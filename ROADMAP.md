@@ -954,8 +954,13 @@ Version set 2026-11-30.
       takes --pages wherever it reads one file; protect/unlock/compress/repair refuse non-PDFs instead of writing an
       unprotected copy; Office conversions no longer clear each other's part files (process id in the name, recent
       ones kept); temp files unique per run, in Linux's private temp folder; broken pipes end quietly
-- [ ] Installer tried both ways (ticked and unticked), an update keeping the choice, and uninstalling
-- [ ] Linux: the .deb and AppImage command line tried in Ubuntu 22.04
+- [x] Installer tried ticked: paginaut-cli on PATH in new terminals, the choice saved, Windows' Installed apps
+      shows 0.9.18 (Claude's shell sees a stale private copy of that registry key: read it from outside its package)
+- [ ] Installer tried unticked, an update keeping the choice, and uninstalling
+- [x] Linux: the AppImage command line tried in Ubuntu 22.04 (pages, read-only, info, text; exit codes)
+- [x] Built 2026-11-30: release/v0.9.18 (Windows installer, Linux .deb and AppImage from Ubuntu 22.04, each signed)
+- [x] Published 2026-11-30: v0.9.18 as the latest GitHub release (releases/latest/download/latest.json checked:
+      0.9.18, all three platforms)
 
 ## 0.9.17 (Windows, Linux): the maximize button answers at once
 Version set 2026-11-26.
