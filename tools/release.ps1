@@ -35,6 +35,12 @@ if (-not $AddonsOnly) {
   }
   Push-Location $root
   try {
+    # The installer is built from Paginaut's copy of Tauri's template (src-tauri/windows/installer.nsi, which says the
+    # tauri-cli version it came from): after a Tauri update, its new template needs Paginaut's marked parts put back.
+    $tauriCli = (Get-Content (Join-Path $root "node_modules\@tauri-apps\cli\package.json") -Raw | ConvertFrom-Json).version
+    if (-not (Select-String -Path (Join-Path $root "src-tauri\windows\installer.nsi") -SimpleMatch "tauri-cli $tauriCli," -Quiet)) {
+      Write-Warning "Tauri's CLI is $tauriCli but src-tauri\windows\installer.nsi comes from another version's template: update it (see its first lines)."
+    }
     if (-not $NoBuild) {
       cmd /c "npx tauri build 2>&1" | Select-String "error|Finished|setup.exe|sign.ps1"
       if ($LASTEXITCODE -ne 0) { throw "The build failed." }

@@ -933,6 +933,30 @@ themselves (docs/PLAY-DATA-SAFETY.md stays "no data collected").
 - [ ] More detail in the log when turned on in Settings
 - [ ] On Linux, tried in the running app (WebKitGTK): the pane, the crash offer, the issue form filled in
 
+## 0.9.18 (Windows, Linux): read-only copies and a command line
+Version set 2026-11-30.
+- [x] Save a read-only copy (Organize pane; "Make read-only" in the command palette): flattened like a locked copy,
+      and restricted to reading, printing and copying under a random permissions password nobody is told. It opens
+      with no password and nobody can lift the restrictions (apps that ignore PDF restrictions still can't change
+      the flattened content)
+- [x] Command line: `paginaut-cli` (cli.rs; docs/CLI.md): info, text, render, merge, pages, split, rotate, protect,
+      unlock, read-only, flatten, compress, repair, convert; `--json` and exit codes for scripts and AI agents.
+      Windows: paginaut-cli.exe (cli/, about 200 KB) runs paginaut.exe --cli in the terminal
+- [x] Windows installer: a parts page with "Command line tool (paginaut-cli)", ticked by default: the file and the
+      install folder on the user's PATH, or neither. Updates keep the choice; /NOCLI leaves it out of a silent
+      install, /CLI includes it. The in-app updater (passive) doesn't add it to an install from before 0.9.18
+      without asking. Built from Paginaut's copy of Tauri's template (src-tauri/windows/installer.nsi, changes marked
+      "Paginaut:"); release.ps1 warns when Tauri's CLI version moves past it
+- [x] Linux: the .deb installs /usr/bin/paginaut-cli (tools/linux.sh release checks it's executable); the AppImage
+      takes --cli
+- [x] Review (17 findings) fixed: a read-only copy of a protected file needs its permissions password (it no longer
+      lifts the open password or the file's own restrictions); the CLI refuses options a command doesn't use and
+      takes --pages wherever it reads one file; protect/unlock/compress/repair refuse non-PDFs instead of writing an
+      unprotected copy; Office conversions no longer clear each other's part files (process id in the name, recent
+      ones kept); temp files unique per run, in Linux's private temp folder; broken pipes end quietly
+- [ ] Installer tried both ways (ticked and unticked), an update keeping the choice, and uninstalling
+- [ ] Linux: the .deb and AppImage command line tried in Ubuntu 22.04
+
 ## 0.9.17 (Windows, Linux): the maximize button answers at once
 Version set 2026-11-26.
 - [x] The maximize/restore button is a plain one again, without Snap Layouts on hover (snap.rs taken out). Windows

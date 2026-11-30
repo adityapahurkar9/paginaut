@@ -1,12 +1,13 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Paginaut",
-  "version": "0.9.17",
+  "version": "0.9.18",
   "identifier": "app.paginaut.reader",
   "build": {
     "frontendDist": "../dist",
     "beforeBuildCommand": "node build.mjs --prod",
-    "beforeDevCommand": "node build.mjs"
+    "beforeDevCommand": "node build.mjs",
+    "beforeBundleCommand": "node tools/build-cli.mjs"
   },
   "app": {
     "withGlobalTauri": false,
@@ -50,7 +51,8 @@
       },
       "nsis": {
         "installMode": "currentUser",
-        "installerHooks": "./windows/hooks.nsh"
+        "installerHooks": "./windows/hooks.nsh",
+        "template": "./windows/installer.nsi"
       },
       "signCommand": {
         "cmd": "powershell",

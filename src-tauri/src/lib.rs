@@ -12,6 +12,8 @@ mod engine_link;
 #[cfg(desktop)]
 mod desk;
 #[cfg(desktop)]
+pub mod cli;
+#[cfg(desktop)]
 mod base64;
 #[cfg(desktop)]
 pub mod addons;
@@ -188,6 +190,11 @@ pub fn installer_switch() -> Option<i32> {
                 defaults::unregister_for_uninstall(&defaults::PAGINAUT, &exe);
                 return Some(0);
             }
+            // The installer's "Command line tool" choice: the install folder on the user's PATH, or off it.
+            "--cli-path-add" | "--cli-path-remove" => {
+                let dir = exe.parent()?;
+                return Some(cli::set_path(arg == "--cli-path-add", dir).map_or(1, |_| 0));
+            }
             _ => {}
         }
     }
@@ -217,7 +224,7 @@ pub fn run() {
 /// any thread starts, so every `std::env::temp_dir()` (and the programs Paginaut starts) uses it; a TMPDIR
 /// someone chose themselves is kept.
 #[cfg(target_os = "linux")]
-fn private_temp() {
+pub(crate) fn private_temp() {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     use std::path::PathBuf;
     let chosen = std::env::var_os("TMPDIR").filter(|t| !t.is_empty() && !["/tmp", "/tmp/", "/var/tmp", "/var/tmp/"].contains(&t.to_string_lossy().as_ref()));

@@ -32,6 +32,8 @@ sync() {
     --exclude '/native/mupdf/build/' --exclude '/native/mupdf/platform/win32/x64/' --exclude '/.git/' \
     "$src/" "$dir/"
   cd "$dir"
+  # The .deb's /usr/bin/paginaut-cli keeps this file's mode, and a copy from Windows may have lost it.
+  chmod 755 src-tauri/linux/paginaut-cli
   # Windows' node_modules hold Windows builds of esbuild and Tauri's CLI: Linux gets its own.
   if [ ! -d node_modules ] || [ package-lock.json -nt node_modules/.package-lock.json ]; then
     npm ci --no-audit --no-fund
@@ -94,12 +96,18 @@ case "$step" in
     cd "$dir"
     # (A development build's source map left in dist/ would be packed into the app.)
     rm -f dist/*.map
+    chmod 755 src-tauri/linux/paginaut-cli
     [ -f native/mupdf/build/linux-$(uname -m)/libmupdf.a ] || bash native/build-mupdf-linux.sh
     command -v cargo-tauri >/dev/null || cargo install tauri-cli --version "^2" --locked
-    APPIMAGE_EXTRACT_AND_RUN=1 NO_STRIP=1 cargo tauri build --bundles deb,appimage --config '{"build":{"beforeBuildCommand":""}}'
+    APPIMAGE_EXTRACT_AND_RUN=1 NO_STRIP=1 cargo tauri build --bundles deb,appimage --config '{"build":{"beforeBuildCommand":"","beforeBundleCommand":""}}'
     ls -la src-tauri/target/release/bundle/deb/*.deb src-tauri/target/release/bundle/appimage/*.AppImage
-    # Next to the Windows installer, where tools/release.ps1 -Publish uploads them from.
     version=$(grep -m1 '"version"' src-tauri/tauri.conf.json | sed -E 's/.*"([0-9.]+)".*/\1/')
+    # The command line must be runnable: /usr/bin/paginaut-cli executable in the .deb.
+    if ! dpkg -c src-tauri/target/release/bundle/deb/*_"$version"_*.deb | grep -E '^-rwxr-xr-x .* (\./)?usr/bin/paginaut-cli$' >/dev/null; then
+      echo "The .deb's /usr/bin/paginaut-cli isn't executable (mode 755)" >&2
+      exit 1
+    fi
+    # Next to the Windows installer, where tools/release.ps1 -Publish uploads them from.
     out="$src/release/v$version"
     mkdir -p "$out"
     cp src-tauri/target/release/bundle/deb/*_"$version"_*.deb src-tauri/target/release/bundle/appimage/*_"$version"_*.AppImage "$out/"

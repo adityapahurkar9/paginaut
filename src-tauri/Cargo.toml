@@ -1,6 +1,6 @@
 [package]
 name = "paginaut"
-version = "0.9.17"
+version = "0.9.18"
 description = "Fast PDF reader, annotator and toolkit"
 edition = "2021"
 license = "AGPL-3.0-or-later"
@@ -27,6 +27,8 @@ similar = { version = "3", default-features = false, features = ["std"] }
 minisign-verify = "0.3"
 # Links in documents open in the browser (Windows and Android).
 tauri-plugin-opener = "2"
+# Random keys: the Linux keyring's, and the throwaway permissions password of a read-only copy.
+getrandom = "0.4"
 
 # Desktop only: the Android viewer gets files from Android itself.
 [target.'cfg(not(target_os = "android"))'.dependencies]
@@ -48,7 +50,6 @@ sha2 = "0.11"
 keyring-core = "1"
 dbus-secret-service-keyring-store = { version = "1", features = ["crypto-rust"] }
 chacha20poly1305 = "0.11"
-getrandom = "0.4"
 # Printing: GTK's print dialog and print jobs (the version Tauri itself uses on Linux; print_linux.rs).
 gtk = "0.18"
 # Signing with certificates: the system's OpenSSL (Windows uses its own crypto; dsc.rs).
@@ -81,6 +82,8 @@ windows = { version = "0.62", features = [
   "Win32_UI_WindowsAndMessaging", "Win32_System_LibraryLoader",
   # The tab being dragged, shown under the mouse outside the window (dragghost.rs).
   "Win32_UI_HiDpi",
+  # The command line (cli.rs): borrowing the terminal when started from one.
+  "Win32_System_Console", "Win32_System_Environment",
   # Printing: Windows' print dialog and GDI.
   "Win32_UI_Controls", "Win32_UI_Controls_Dialogs", "Win32_Graphics_Gdi", "Win32_Storage_Xps",
   # Read aloud: the voices installed in Windows.

@@ -81,8 +81,14 @@ pub struct Office {
 
 impl Office {
     pub fn new(local_data: &Path) -> Office {
+        clean_cache(&local_data.join("converted"));
+        Self::shared(local_data)
+    }
+
+    /// For the command line (cli.rs): the same folders, without clearing the cache, where the app (or another
+    /// run) may be writing a conversion right now.
+    pub fn shared(local_data: &Path) -> Office {
         let cache = local_data.join("converted");
-        clean_cache(&cache);
         Office {
             pack_dir: local_data.join("libreoffice"),
             data: local_data.to_path_buf(),
@@ -183,7 +189,8 @@ impl Office {
         if !pdf.is_file() {
             // Its own temporary name: the same file may be opening in two places at once.
             static RUN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            let part = self.cache.join(format!("{key:016x}-{}.part.pdf", RUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+            // With the process id: the command line (cli.rs) converts into the same folder as the app.
+            let part = self.cache.join(format!("{key:016x}-{}-{}.part.pdf", std::process::id(), RUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
             let res = match which {
                 "msoffice" => com::convert(app, path, &part.to_string_lossy(), TIMEOUT),
                 _ => {
@@ -270,9 +277,14 @@ fn fnv(s: &str) -> u64 {
 /// PDFs made more than a week ago go (they're remade when needed).
 fn clean_cache(dir: &Path) {
     let Ok(list) = std::fs::read_dir(dir) else { return };
-    let week = std::time::SystemTime::now() - Duration::from_secs(7 * 86400);
+    let now = std::time::SystemTime::now();
+    let (week, hour) = (now - Duration::from_secs(7 * 86400), now - Duration::from_secs(3600));
     for e in list.flatten() {
-        if e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t < week) || e.file_name().to_string_lossy().contains(".part") {
+        let modified = e.metadata().and_then(|m| m.modified());
+        // A part file is a conversion that didn't finish, unless it's recent: the command line (cli.rs) may be
+        // writing it now (conversions stop after a few minutes).
+        let part = e.file_name().to_string_lossy().contains(".part");
+        if modified.as_ref().is_ok_and(|t| *t < week) || (part && modified.as_ref().map_or(true, |t| *t < hour)) {
             let _ = std::fs::remove_file(e.path());
         }
     }

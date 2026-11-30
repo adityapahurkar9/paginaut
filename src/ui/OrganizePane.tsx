@@ -2,11 +2,12 @@
 // split, crop), marks on every page, the document (properties, protection, size, repair), and getting content out.
 import type { ComponentChild } from "preact";
 import {
-  Combine, Crop, FileArchive, FileInput, FileLock2, FilePlus2, FileText, Hash, Image, ImagePlus, Info, LayoutGrid, Paperclip, Scissors, SquareDashed,
+  BookLock, Combine, Crop, FileArchive, FileInput, FileLock2, FilePlus2, FileText, Hash, Image, ImagePlus, Info, LayoutGrid, Paperclip, Scissors, SquareDashed,
   Stamp, Table, Tags, Wrench, X,
 } from "lucide-preact";
 import { attachFiles, openPageTable, picturesDialog, showAttachments, startArea } from "../extract";
 import { bookScreen } from "../modes";
+import * as P from "../pages";
 import { startPageSize } from "../pagesize";
 import { closePane, pane } from "../panes";
 import { activeTab, type Tab } from "../store";
@@ -67,6 +68,7 @@ export function OrganizePane() {
           <h3>Document</h3>
           <Row icon={ic(Info)} label="Document properties…" hint="Ctrl+D" disabled={!ready} run={run(startProperties)} />
           <Row icon={ic(FileLock2)} label="Protect with a password…" disabled={!pdf} run={run((t) => startSecure(t, "protect"))} />
+          <Row icon={ic(BookLock)} label="Save a read-only copy…" disabled={!pdf} run={run((t) => void P.saveFlattened(t, true, true))} />
           <Row icon={ic(FileArchive)} label="Reduce file size…" disabled={!pdf} run={run((t) => startSecure(t, "compress"))} />
           <Row icon={ic(Wrench)} label="Repair…" disabled={!pdf} run={run((t) => startSecure(t, "repair"))} />
         </section>

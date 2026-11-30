@@ -21,6 +21,9 @@
           "libssl3 | libssl3t64"
         ],
         "section": "text",
+        "files": {
+          "/usr/bin/paginaut-cli": "./linux/paginaut-cli"
+        },
         "desktopTemplate": "./linux/paginaut.desktop"
       },
       "appimage": {

@@ -2265,8 +2265,15 @@ impl Engine {
     /// Saves a copy with form fields (and annotations, if asked) turned into plain
     /// page content, with the given page order and rotations. The open document
     /// is left as it is.
-    pub fn save_flattened(&self, id: DocId, target: String, order: Vec<usize>, rot: Vec<i32>, annots: bool) -> Result<(), String> {
+    /// With `read_only`, the copy is also restricted to reading, printing and copying, under a random permissions
+    /// password nobody is told: it opens with no password, and nobody can lift the restrictions.
+    pub fn save_flattened(&self, id: DocId, target: String, order: Vec<usize>, rot: Vec<i32>, annots: bool, read_only: bool) -> Result<(), String> {
         let d = self.doc(id)?;
+        // A read-only copy is protected anew (no open password, its own permissions): like changing the protection in
+        // save_with, only the owner may, or the open password and the file's own restrictions would be lifted.
+        if read_only && !self.security(id)?.owner {
+            return Err("Enter the permissions password first: only its owner can change how this file is protected.".into());
+        }
         // The document as it is in memory goes to a temporary copy, which is flattened into a second one beside the
         // target: a failure leaves neither half a file nor a damaged target.
         let copy_path = temp_path(id, "flatten");
@@ -2275,7 +2282,16 @@ impl Engine {
             let copy = Document::open(&copy_path)?.unlocked_with(d.password.lock().as_deref());
             copy.apply_page_edits(&rot, &order, d.file_pages.load(Ordering::Relaxed))?;
             copy.bake(annots)?;
-            copy.save_pdf(out, false)
+            if read_only {
+                let mut key = [0u8; 24];
+                getrandom::fill(&mut key).map_err(|e| e.to_string())?;
+                let owner: String = key.iter().map(|b| format!("{b:02x}")).collect();
+                // PDF permission bits taken away: other changes (3), comments and forms (5, 8), pages (10).
+                let perms = !((1 << 3) | (1 << 5) | (1 << 8) | (1 << 10));
+                copy.save_pdf_with(out, Some(Some((&owner, "", perms))), false)
+            } else {
+                copy.save_pdf(out, false)
+            }
         });
         let _ = std::fs::remove_file(&copy_path);
         res

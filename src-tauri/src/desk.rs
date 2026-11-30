@@ -659,9 +659,9 @@ pub async fn annot_edit(
 }
 
 #[tauri::command]
-pub async fn save_flattened(state: State<'_, AppState>, doc: DocId, target: String, order: Vec<usize>, rot: Vec<i32>, annots: bool) -> Res<()> {
+pub async fn save_flattened(state: State<'_, AppState>, doc: DocId, target: String, order: Vec<usize>, rot: Vec<i32>, annots: bool, read_only: Option<bool>) -> Res<()> {
     let engine = state.engine.clone();
-    blocking(move || engine.save_flattened(doc, target, order, rot, annots)).await
+    blocking(move || engine.save_flattened(doc, target, order, rot, annots, read_only.unwrap_or(false))).await
 }
 
 // ---------------------------------------------------------------- digital signatures

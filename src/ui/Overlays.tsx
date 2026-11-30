@@ -261,6 +261,7 @@ function commands(): Item[] {
     c("Page labels (how pages are numbered)…", withTab((t) => startLabels(t)), "", () => hasDoc() && !!activeTab.value?.info.value?.isPdf),
     c("Document properties (title, author)…", withTab((t) => startProperties(t)), "Ctrl+D", hasDoc),
     c("Protect with a password (encrypt, restrict printing or copying)…", withTab((t) => startSecure(t, "protect")), "", () => hasDoc() && !!activeTab.value?.info.value?.isPdf),
+    c("Make read-only (save a copy that can't be changed, no password)…", withTab((t) => void P.saveFlattened(t, true, true)), "", () => hasDoc() && !!activeTab.value?.info.value?.isPdf),
     c("Remove password / unlock…", withTab((t) => startSecure(t, "protect")), "", () => hasDoc() && !!activeTab.value?.info.value?.isPdf),
     c("Reduce file size (compress)…", withTab((t) => startSecure(t, "compress")), "", () => hasDoc() && !!activeTab.value?.info.value?.isPdf),
     c("Repair a damaged PDF…", withTab((t) => startSecure(t, "repair")), "", () => hasDoc() && !!activeTab.value?.info.value?.isPdf),

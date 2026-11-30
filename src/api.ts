@@ -575,8 +575,8 @@ export const api = {
   widgetToggle: (doc: number, page: number, num: number) => invoke<FormChange>("widget_toggle", { doc, page, num }),
   docUndo: (doc: number, redo: boolean) => invoke<FormChange>("doc_undo", { doc, redo }),
   formReset: (doc: number) => invoke<FormChange>("form_reset", { doc }),
-  saveFlattened: (doc: number, target: string, order: number[], rot: number[], annots: boolean) =>
-    invoke<void>("save_flattened", { doc, target, order, rot, annots }),
+  saveFlattened: (doc: number, target: string, order: number[], rot: number[], annots: boolean, readOnly = false) =>
+    invoke<void>("save_flattened", { doc, target, order, rot, annots, readOnly }),
   /** A repaired e-book (DocInfo.repaired) saved as the PDF it's shown as, or as a flowing EPUB. */
   saveRepaired: (doc: number, target: string, pdf: boolean) => invoke<void>("save_repaired", { doc, target, pdf }),
   officeEngines: (fresh = false) => invoke<OfficeEngines>("office_engines", { fresh }),

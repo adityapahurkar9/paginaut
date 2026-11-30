@@ -1,0 +1,3 @@
+#!/bin/sh
+# Paginaut's command line: paginaut-cli <command> ... (see paginaut-cli --help).
+exec /usr/bin/paginaut --cli "$@"

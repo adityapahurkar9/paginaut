@@ -57,7 +57,7 @@ fn main() {
     let w = ws(&d2);
     println!("after save+reopen: name={:?} total={:?} agree on={} country={:?}", field(&w, "name")["v"], field(&w, "total")["v"], field(&w, "agree")["on"], field(&w, "country")["v"]);
     let flat = dir.join("form-flat.pdf");
-    engine.save_flattened(saved.doc_id, flat.to_str().unwrap().into(), (0..n).collect(), vec![0; n], false).unwrap();
+    engine.save_flattened(saved.doc_id, flat.to_str().unwrap().into(), (0..n).collect(), vec![0; n], false, false).unwrap();
     let f = engine.open(flat.to_str().unwrap()).unwrap();
     let fd = engine.doc(f.doc_id).unwrap();
     println!("flattened: fields={} widgets on page={}", fd.forms_init().unwrap().fields, ws(&fd).len());

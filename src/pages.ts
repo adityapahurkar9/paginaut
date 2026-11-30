@@ -470,22 +470,26 @@ export async function saveWithOptions(tab: Tab, opts: SaveOptions, target: strin
 
 /**
  * A copy that can't be changed by ordinary editing: form fields become part of
- * the page, and with `annots` so do comments and placed signatures.
+ * the page, and with `annots` so do comments and placed signatures. With `readOnly`, both, and the copy is
+ * also restricted to reading, printing and copying (no password to open it, and none anyone could lift it with).
  */
-export async function saveFlattened(tab: Tab, annots = false) {
+export async function saveFlattened(tab: Tab, annots = false, readOnly = false) {
   const info = tab.info.value;
   const e = tab.edits.value;
   if (!info || !e) return;
   const stem = baseName(tab.path).replace(/\.[^.]+$/, "");
+  if (readOnly) annots = true;
+  const kind = readOnly ? "read-only" : annots ? "locked" : "flattened";
   const target = await saveDialog({
-    title: annots ? "Save a locked copy" : "Save a flattened copy",
-    defaultPath: tab.path.replace(/[^\\/]+$/, `${stem} (${annots ? "locked" : "flattened"}).pdf`),
+    title: `Save a ${kind} copy`,
+    defaultPath: tab.path.replace(/[^\\/]+$/, `${stem} (${kind}).pdf`),
     filters: [{ name: "PDF", extensions: ["pdf"] }],
   });
   if (!target) return;
   try {
-    await api.saveFlattened(info.docId, target, e.order, e.rot, annots);
-    showToast(`Saved ${baseName(target)}`);
+    await api.saveFlattened(info.docId, target, e.order, e.rot, annots, readOnly);
+    if (readOnly) showToast(`Saved ${baseName(target)}: it opens without a password and can be read, printed and copied from, but not changed`, 6000);
+    else showToast(`Saved ${baseName(target)}`);
   } catch (err) {
     showToast(`Couldn't save: ${err}`, 5000);
   }

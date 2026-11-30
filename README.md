@@ -4,6 +4,13 @@ Free, open-source PDF reader and editor for Windows and Linux, with an offline r
 
 Website: [adityapahurkar9.github.io/paginaut](https://adityapahurkar9.github.io/paginaut/)
 
+## Command line
+
+On Windows and Linux, `paginaut-cli` runs Paginaut's engine from a terminal, a script or an AI agent: merge, split,
+protect, make read-only, compress, convert, extract text, render pages and more. Every command can print JSON, and
+exit codes say what went wrong. The Windows installer includes it by default, and you can untick it there. See
+[docs/CLI.md](docs/CLI.md).
+
 ## Official builds
 
 Paginaut is only published in these places:
