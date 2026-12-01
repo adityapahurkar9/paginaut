@@ -7,11 +7,11 @@ import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { FileText, Wrench, X } from "lucide-preact";
 import type { OfficeEngine } from "../api";
 import {
-  available, convertDialog, convertible, engineName, engines, install, installError, installLibreOffice, isOffice, likelyEngine, loadEngines, OFFICE_EXT, WEB_EXT,
+  available, convertDialog, convertible, engineName, engines, install, installError, installLibreOffice, isOffice, isWeb, likelyEngine, loadEngines, OFFICE_EXT, WEB_EXT,
   reconvert, reconverting, removeLibreOffice, runConvert, setPreference, startConvert, stopInstall, type ConvertItem,
 } from "../office";
 import * as P from "../pages";
-import { baseName, onLinux, openFiles, openSettings, settings, showToast, type Tab } from "../store";
+import { baseName, onLinux, openFiles, openSettings, settings, showToast, updateSettings, type Tab } from "../store";
 import { startMergePictures, testHook } from "./PagesUI";
 
 const mb = (bytes: number) => `${Math.round(bytes / (1 << 20)).toLocaleString()} MB`;
@@ -350,6 +350,24 @@ export function FilesToPdf() {
                   </span>
                 ) : it.state === "error" ? (
                   <span class="convert-note error-text">{it.note}</span>
+                ) : isWeb(it.path) ? (
+                  <select
+                    class="inp sm"
+                    value={it.engine === "browser" ? "browser" : "auto"}
+                    disabled={d.running}
+                    aria-label={`How to make ${baseName(it.path)} a PDF`}
+                    title="Browser quality: laid out like a browser shows it (scripts, modern styles, web fonts), using a little more memory while it converts"
+                    onChange={(e) => {
+                      const engine = (e.target as HTMLSelectElement).value as "auto" | "browser";
+                      updateSettings({ webEngine: engine === "browser" ? "browser" : "paginaut" });
+                      const items = d.items.slice();
+                      items[i] = { ...it, engine, state: "waiting", note: undefined };
+                      set({ items });
+                    }}
+                  >
+                    <option value="auto">Paginaut (light, simple pages)</option>
+                    <option value="browser">Browser quality</option>
+                  </select>
                 ) : !isOffice(it.path) ? (
                   <span class="convert-note">Made by Paginaut</span>
                 ) : (
@@ -378,6 +396,12 @@ export function FilesToPdf() {
             );
           })}
         </div>
+      )}
+      {d.items.some((i) => i.engine === "browser" && i.state !== "done") && (
+        <label class="check-row">
+          <input type="checkbox" checked={!!settings.value.webOnline} disabled={d.running} onChange={(e) => updateSettings({ webOnline: (e.target as HTMLInputElement).checked })} /> Let web pages load pictures, styles and
+          fonts from the internet
+        </label>
       )}
       {engines.value && !engines.value.msoffice && !engines.value.pack && !engines.value.installed && d.items.some((i) => isOffice(i.path)) && (
         <span class="secure-warn">

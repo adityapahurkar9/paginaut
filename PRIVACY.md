@@ -29,6 +29,9 @@ here:
 - **Downloads you choose:** text-recognition languages (from GitHub), read-aloud voices (from Hugging Face) and
   LibreOffice (from The Document Foundation). Each file is checked against the signed list that ships with the app.
 - **Links** in documents open in your browser when you click them.
+- **Web pages to PDF:** a web page made into a PDF at "Browser quality" is kept offline. Only if you tick "Let web
+  pages load pictures, styles and fonts from the internet" does the page fetch what it links to, from the sites it
+  names, as a browser would.
 
 Your documents, settings, signatures and everything else stay on your computer. Saved signatures are kept
 encrypted with your system's key store.
@@ -48,4 +51,4 @@ it. What you post on GitHub is public and is covered by GitHub's own privacy sta
 
 Questions about this policy: open an issue at https://github.com/adityapahurkar9/paginaut/issues.
 
-Last updated: 22 November 2026.
+Last updated: 1 December 2026.

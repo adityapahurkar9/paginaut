@@ -588,10 +588,10 @@ export const api = {
   },
   officeInstallStop: () => invoke<void>("office_install_stop"),
   officeRemove: () => invoke<OfficeEngines>("office_remove"),
-  /** Converts an Office file into the PDF `out`; resolves with the converter's name. */
   /** A file into the PDF `out` (with `pdfa`, a PDF/A part: as PDF/A). left: what PDF/A it couldn't meet; substitutes: fonts that stood in. */
-  officeConvert: (path: string, out: string, engine?: OfficeEngine, pdfa?: number) =>
-    invoke<{ by: string; left: string[]; substitutes: string[] }>("office_convert", { path, out, engine: engine ?? null, pdfa: pdfa || null }),
+  /** engine "browser": a web page laid out by the browser engine (online: it may fetch from the internet). */
+  officeConvert: (path: string, out: string, engine?: OfficeEngine | "browser", pdfa?: number, online?: boolean) =>
+    invoke<{ by: string; left: string[]; substitutes: string[] }>("office_convert", { path, out, engine: engine ?? null, pdfa: pdfa || null, online: online ?? null }),
   /** Which programs can make Word and PowerPoint files here, best first. */
   convertOptions: () => invoke<{ docx: OfficeEngine[]; pptx: OfficeEngine[] }>("convert_options"),
   /** Converts under `sid` (newId()), which convertStop takes to stop it. */

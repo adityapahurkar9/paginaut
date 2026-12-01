@@ -120,6 +120,10 @@ export interface Settings {
   ocr: { langs: string[]; quality: "fast" | "best" };
   /** Which converter opens Office files ("auto": Microsoft Office, else LibreOffice, else the text preview). */
   officeEngine: "auto" | "msoffice" | "libreoffice" | "builtin";
+  /** Web pages to PDF: by Paginaut's own layout (light, simple pages) or the browser engine; and whether the browser
+   * engine may fetch what a page links to on the internet. */
+  webEngine?: "paginaut" | "browser";
+  webOnline?: boolean;
   /** The side bar at the right edge: its panes' buttons in order, those taken off it, and whether it shows. */
   rail?: { order: string[]; hidden: string[]; visible: boolean };
   /** The theme (a preset's id or one of the user's own). `theme` is its light or dark mode. */

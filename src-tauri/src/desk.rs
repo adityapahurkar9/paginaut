@@ -1137,19 +1137,43 @@ pub struct FileConverted {
     substitutes: Vec<String>,
 }
 
-/// Converts a file into the PDF `out`: an Office file with `engine` (or the preferred converter), anything else
-/// Paginaut opens (web pages, e-books, pictures, XPS) by itself. With `pdfa` (a part), saved as PDF/A.
+/// Who made a web page's PDF with the browser engine.
+#[cfg(windows)]
+const BROWSER: &str = "Microsoft Edge WebView2";
+#[cfg(not(windows))]
+const BROWSER: &str = "WebKitGTK";
+
+/// Converts a file into the PDF `out`: an Office file with `engine` (or the preferred converter), a web page with
+/// the browser engine when `engine` is "browser" (`online`: it may fetch what the page links to on the internet),
+/// anything else Paginaut opens (web pages, e-books, pictures, XPS) by itself. With `pdfa` (a part), saved as PDF/A.
 #[tauri::command]
 pub async fn office_convert(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     office: State<'_, Arc<Office>>,
     path: String,
     out: String,
     engine: Option<String>,
     pdfa: Option<i32>,
+    online: Option<bool>,
 ) -> Res<FileConverted> {
     let office = office.inner().clone();
     let engine_ = state.engine.clone();
+    // A web page laid out by the browser engine ("browser"): the PDF is made here, then saved as PDF/A if asked.
+    if engine.as_deref() == Some("browser") {
+        let made = if pdfa.is_some() { format!("{out}.paginaut-pdf") } else { out.clone() };
+        crate::webpdf::print(&app, &path, &made, online.unwrap_or(false)).await?;
+        let Some(part) = pdfa else {
+            return Ok(FileConverted { by: BROWSER.into(), left: vec![], substitutes: vec![] });
+        };
+        return blocking(move || {
+            let saved = engine_.pdfa_from_file(&made, &out, part, &pdfa_find);
+            let _ = std::fs::remove_file(&made);
+            let saved = saved?;
+            Ok(FileConverted { by: BROWSER.into(), left: saved.left.issues.iter().map(|i| i.text.clone()).collect(), substitutes: saved.substitutes })
+        })
+        .await;
+    }
     blocking(move || {
         let Some(part) = pdfa else {
             let by = if crate::office::kind(&path).is_some() {

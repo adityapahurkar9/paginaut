@@ -22,6 +22,8 @@ mod update;
 #[cfg(desktop)]
 mod appwindows;
 #[cfg(desktop)]
+mod webpdf;
+#[cfg(desktop)]
 mod defaults;
 #[cfg(windows)]
 #[cfg(windows)]

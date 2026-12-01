@@ -34,6 +34,8 @@ pub const KINDS: &[Kind] = &[
     Kind { id: "ebook", name: "E-book", exts: &["epub", "mobi", "fb2", "fbz"], core: true, others: false, mimes: &["application/epub+zip", "application/x-mobipocket-ebook", "application/x-fictionbook+xml", "application/x-zip-compressed-fb2"] },
     Kind { id: "comic", name: "Comic book", exts: &["cbz", "cbr", "cbt"], core: true, others: false, mimes: &["application/vnd.comicbook+zip", "application/x-cbz", "application/vnd.comicbook-rar", "application/x-cbr", "application/x-cbt"] },
     Kind { id: "markdown", name: "Markdown document", exts: &["md", "markdown"], core: false, others: false, mimes: &["text/markdown"] },
+    // Browsers own web pages: Paginaut is offered for them only when picked, and never as their default.
+    Kind { id: "web", name: "Web page", exts: &["html", "htm", "xhtml"], core: false, others: true, mimes: &["text/html", "application/xhtml+xml"] },
     Kind {
         id: "picture",
         name: "Picture",

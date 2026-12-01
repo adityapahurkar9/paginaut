@@ -21,6 +21,7 @@ export const isOffice = (path: string) => OFFICE_EXT.includes(ext(path));
 /** Other files Convert to PDF takes (Paginaut makes those PDFs itself). */
 export const WEB_EXT = ["html", "htm", "xhtml"];
 const OTHER_EXT = [...WEB_EXT, "md", "markdown", "epub", "mobi", "fb2", "xps", "oxps", "txt"];
+export const isWeb = (path: string) => WEB_EXT.includes(ext(path));
 export const convertible = (path: string) => isOffice(path) || OTHER_EXT.includes(ext(path));
 export type OfficeKind = "word" | "excel" | "powerpoint";
 export function officeKind(path: string): OfficeKind | null {
@@ -164,8 +165,9 @@ export async function removeLibreOffice() {
 
 export interface ConvertItem {
   path: string;
-  /** Converter for this file ("auto": the preferred one). */
-  engine: "auto" | OfficeEngine;
+  /** Converter for this file ("auto": the preferred one; for a web page, Paginaut's own layout; "browser": the
+   * browser engine). */
+  engine: "auto" | OfficeEngine | "browser";
   state: "waiting" | "converting" | "done" | "error";
   out?: string;
   note?: string;
@@ -190,7 +192,7 @@ export function startConvert(paths: string[] = []) {
   void loadEngines();
   const cur = convertDialog.value;
   const have = new Set(cur?.items.map((i) => pathKey(i.path)));
-  const added: ConvertItem[] = paths.filter((p) => convertible(p) && !have.has(pathKey(p))).map((path) => ({ path, engine: "auto", state: "waiting" }));
+  const added: ConvertItem[] = paths.filter((p) => convertible(p) && !have.has(pathKey(p))).map((path) => ({ path, engine: isWeb(path) && settings.value.webEngine === "browser" ? "browser" : "auto", state: "waiting" }));
   convertDialog.value = { items: [...(cur?.items ?? []), ...added], folder: cur?.folder ?? null, running: cur?.running ?? false, pdfa: cur?.pdfa };
   openConvertPane();
 }
@@ -235,7 +237,7 @@ export async function runConvert() {
     taken.add(pathKey(out));
     update(i, { state: "converting" });
     try {
-      const r = await api.officeConvert(it.path, out, it.engine === "auto" ? undefined : it.engine, d.pdfa);
+      const r = await api.officeConvert(it.path, out, it.engine === "auto" ? undefined : it.engine, d.pdfa, settings.value.webOnline);
       const warn = [
         r.left.length ? `Not quite PDF/A-${d.pdfa}b: ${r.left.join("; ")}` : "",
         r.substitutes.length ? `Fonts that stood in: ${r.substitutes.join("; ")}` : "",

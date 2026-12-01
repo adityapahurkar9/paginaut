@@ -933,6 +933,26 @@ themselves (docs/PLAY-DATA-SAFETY.md stays "no data collected").
 - [ ] More detail in the log when turned on in Settings
 - [ ] On Linux, tried in the running app (WebKitGTK): the pane, the crash offer, the issue form filled in
 
+## 0.9.19 (Windows, Linux): web pages to PDF at browser quality, Paginaut in Open with for web pages
+Not built yet (2026-12-01).
+- [x] Convert › Files to PDF: each web page (.html, .htm, .xhtml) has "Paginaut (light, simple pages)" (MuPDF's own
+      layout, as before, the default) or "Browser quality" (src-tauri/src/webpdf.rs): a hidden window of the engine
+      the app already runs on (WebView2 on Windows, WebKitGTK on Linux) loads the page with its scripts, modern CSS
+      and fonts, prints it to an A4 PDF and closes, so its memory is held only for those seconds (about 1.5 s for a
+      page). The choice is remembered (settings.webEngine); PDF/A works with it too
+- [x] The page can't reach Paginaut: its window's label ("webpdf-N") matches no capability and Tauri treats a
+      `file:` page as remote, so every command is refused; no new windows, downloads or navigation away from its
+      file. Paginaut's own window lists (appwindows.rs `ours`) leave the hidden window out
+- [x] Offline unless "Let web pages load pictures, styles and fonts from the internet" is ticked (settings.webOnline,
+      off by default). Windows: DevTools' Network.emulateNetworkConditions offline + setCacheDisabled (a
+      WebResourceRequested filter was tried first: requests were seen but pictures still loaded); Linux: its own
+      browser context (data directory in the temp folder) with a proxy that goes nowhere. Checked with a test page
+      (a picture from the internet, fetch, window.open, a Tauri invoke) on both platforms, and the site's index.html
+- [x] A missing file is an error (the browser would print its own "can't reach this page")
+- [x] Web pages (.html, .htm, .xhtml; text/html, application/xhtml+xml) offered in Settings › Default app with the
+      other apps' types (ticked by the user, never a default by itself); the Linux desktop entry lists them
+- [ ] paginaut-cli convert: a --browser option (needs the app's window loop)
+
 ## 0.9.18 (Windows, Linux): read-only copies and a command line
 Version set 2026-11-30.
 - [x] Save a read-only copy (Organize pane; "Make read-only" in the command palette): flattened like a locked copy,

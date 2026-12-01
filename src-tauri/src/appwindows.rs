@@ -67,6 +67,11 @@ pub fn open_main(app: &AppHandle, launch: &[String]) -> Result<WebviewWindow, St
 }
 
 /// A window's number: 0 for "main", n for "w-n" (the page counts its request ids from it too, api.ts).
+/// Whether `label` is one of Paginaut's own windows (not a hidden one, like webpdf.rs's page printer).
+pub fn ours(label: &str) -> bool {
+    label == "main" || label.starts_with("w-")
+}
+
 pub fn window_index(label: &str) -> u64 {
     label.strip_prefix("w-").and_then(|n| n.parse().ok()).unwrap_or(0)
 }
@@ -89,7 +94,7 @@ pub fn window_ready(win: &WebviewWindow) {
 pub fn on_window_event(win: &tauri::Window, event: &tauri::WindowEvent) {
     let state = win.state::<Windows>();
     match event {
-        tauri::WindowEvent::Focused(true) => *state.last_focused.lock() = win.label().to_owned(),
+        tauri::WindowEvent::Focused(true) if ours(win.label()) => *state.last_focused.lock() = win.label().to_owned(),
         tauri::WindowEvent::Destroyed => {
             state.reports.lock().remove(win.label());
             // A tab moved here that the page never took (it didn't start, or the window was closed at once): the
@@ -100,7 +105,7 @@ pub fn on_window_event(win: &tauri::Window, event: &tauri::WindowEvent) {
                 let app = win.app_handle();
                 let back = from
                     .and_then(|l| app.get_webview_window(&l))
-                    .or_else(|| app.webview_windows().into_values().find(|w| w.label() != win.label()));
+                    .or_else(|| app.webview_windows().into_values().find(|w| w.label() != win.label() && ours(w.label())));
                 if let Some(w) = back {
                     let _ = w.emit_to(w.label(), "tab-arrive", serde_json::json!({ "tab": tab, "atX": null }));
                 }
@@ -113,7 +118,7 @@ pub fn on_window_event(win: &tauri::Window, event: &tauri::WindowEvent) {
 /// The window used last (another one if it's gone).
 fn last_window(app: &AppHandle) -> Option<WebviewWindow> {
     let label = app.state::<Windows>().last_focused.lock().clone();
-    app.get_webview_window(&label).or_else(|| app.webview_windows().into_values().next())
+    app.get_webview_window(&label).or_else(|| app.webview_windows().into_values().find(|w| ours(w.label())))
 }
 
 /// Opens a new window, with its top-left at `at` (physical pixels on the screen) or a little below and right of
@@ -233,7 +238,7 @@ pub fn window_list(window: WebviewWindow, state: State<'_, Windows>) -> Vec<Wind
         .app_handle()
         .webview_windows()
         .into_keys()
-        .filter(|l| l != window.label())
+        .filter(|l| l != window.label() && ours(l))
         .map(|label| {
             let title = reports.get(&label).map(|r| r.summary.clone()).unwrap_or_else(|| "Paginaut".into());
             WindowEntry { label, title }
@@ -293,7 +298,7 @@ pub fn window_at(window: WebviewWindow, state: State<'_, Windows>) -> Option<Dro
                 && c.y < p.y as f64 + s.height as f64
         })
         .cloned();
-    let target = target.filter(|w| w.label() != window.label())?;
+    let target = target.filter(|w| w.label() != window.label() && ours(w.label()))?;
     let p = target.inner_position().ok()?;
     let scale = target.scale_factor().unwrap_or(1.0);
     let (x, y) = ((c.x - p.x as f64) / scale, (c.y - p.y as f64) / scale);

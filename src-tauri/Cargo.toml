@@ -52,6 +52,8 @@ dbus-secret-service-keyring-store = { version = "1", features = ["crypto-rust"] 
 chacha20poly1305 = "0.11"
 # Printing: GTK's print dialog and print jobs (the version Tauri itself uses on Linux; print_linux.rs).
 gtk = "0.18"
+# Web pages to PDF with the browser engine (webpdf.rs): the WebKitGTK version Tauri itself uses.
+webkit2gtk = { version = "2.0", features = ["v2_40"] }
 # Signing with certificates: the system's OpenSSL (Windows uses its own crypto; dsc.rs).
 openssl = "0.10"
 openssl-sys = "0.9"
