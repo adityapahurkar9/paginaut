@@ -67,7 +67,10 @@ export function pageDetails(): Rows {
   } catch {
     // No WebGL: nothing to say about the graphics.
   }
-  rows.push(["Screen", `${screen.width} × ${screen.height}, scale ${Math.round(devicePixelRatio * 100)}%`]);
+  // The size apps lay out in (CSS pixels), the screen's own pixels, and the scale between them (Android's display
+  // density, Windows' scaling): the app fills the screen at its full sharpness either way.
+  const px = (n: number) => Math.round(n * devicePixelRatio);
+  rows.push(["Screen", `${screen.width} × ${screen.height} at scale ${Math.round(devicePixelRatio * 100)}% (${px(screen.width)} × ${px(screen.height)} pixels)`]);
   rows.push(["Language", navigator.language]);
   return rows;
 }

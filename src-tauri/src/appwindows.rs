@@ -66,12 +66,12 @@ pub fn open_main(app: &AppHandle, launch: &[String]) -> Result<WebviewWindow, St
     Ok(win)
 }
 
-/// A window's number: 0 for "main", n for "w-n" (the page counts its request ids from it too, api.ts).
 /// Whether `label` is one of Paginaut's own windows (not a hidden one, like webpdf.rs's page printer).
 pub fn ours(label: &str) -> bool {
     label == "main" || label.starts_with("w-")
 }
 
+/// A window's number: 0 for "main", n for "w-n" (the page counts its request ids from it too, api.ts).
 pub fn window_index(label: &str) -> u64 {
     label.strip_prefix("w-").and_then(|n| n.parse().ok()).unwrap_or(0)
 }
@@ -108,6 +108,18 @@ pub fn on_window_event(win: &tauri::Window, event: &tauri::WindowEvent) {
                     .or_else(|| app.webview_windows().into_values().find(|w| w.label() != win.label() && ours(w.label())));
                 if let Some(w) = back {
                     let _ = w.emit_to(w.label(), "tab-arrive", serde_json::json!({ "tab": tab, "atX": null }));
+                }
+            }
+            // The last of Paginaut's windows closed: a web page still being made into a PDF in a hidden window
+            // (webpdf.rs) would keep Paginaut running with nothing on screen, and a new start would go to it. It ends
+            // (its conversion fails), and Paginaut with it.
+            if ours(win.label()) {
+                let app = win.app_handle();
+                let wins = app.webview_windows();
+                if !wins.keys().any(|l| l != win.label() && ours(l)) {
+                    for (_, w) in wins.into_iter().filter(|(l, _)| l.starts_with(crate::webpdf::LABEL)) {
+                        let _ = w.destroy();
+                    }
                 }
             }
         }

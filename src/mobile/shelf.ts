@@ -127,7 +127,7 @@ async function fillCovers() {
       let p: Picked | null = null;
       let meta: BookMeta = { title: "", author: "", pages: 0, cover: false };
       try {
-        p = await native.reopen(it.id);
+        p = await native.reopenQuiet(it.id);
         if (p.path) meta = await native.bookCover(p.path, it.fp);
       } catch {
         /* a book that won't open keeps its file name and a plain cover */

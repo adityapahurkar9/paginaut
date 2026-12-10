@@ -76,14 +76,22 @@ class PaginautPlugin(private val activity: Activity) : Plugin(activity) {
    * could answer that it isn't there. Taken by takeIntent along with `pending`.
    */
   @Volatile private var prefetch: Future<JSObject>? = null
+  /** Brought back after Android ended the app: told to the page once (it opens again what was open). */
+  @Volatile private var restoring = false
   private var webView: WebView? = null
 
   override fun load(webView: WebView) {
     this.webView = webView
     // Big files read in place last time: their links (and any one-visit copies) go.
     File(activity.cacheDir, "direct").deleteRecursively()
-    pending = docUri(activity.intent)
-    pending?.let { startReading(it) }
+    // Brought back after Android ended the app: its first intent was taken back then (unless the page never got as
+    // far: MainActivity.wasTaken), so what was open opens again instead (`restoring`).
+    val sent = docUri(activity.intent)
+    if (MainActivity.restored && (sent == null || MainActivity.wasTaken(activity, sent))) restoring = true
+    else {
+      pending = sent
+      pending?.let { startReading(it) }
+    }
     // Android 15 and later always draw the app behind the status and navigation bars. The page keeps
     // clear of them, the camera cutout and the keyboard itself, from the sizes passed here as CSS
     // pixels. (Padding the WebView's parent didn't last: AppCompat resets it on rotation.)
@@ -116,16 +124,14 @@ class PaginautPlugin(private val activity: Activity) : Plugin(activity) {
   override fun onNewIntent(intent: Intent) {
     val uri = docUri(intent) ?: return
     pending = uri
+    // A file newly sent: it's what opens, not what was open before Android ended the app.
+    restoring = false
     startReading(uri)
     // Tell the page (it may have asked already, as the app came to the front, and found nothing).
     activity.runOnUiThread { webView?.evaluateJavascript("window.paginautIntent && window.paginautIntent()", null) }
   }
 
-  private fun docUri(intent: Intent?): Uri? = when (intent?.action) {
-    Intent.ACTION_VIEW -> intent.data
-    Intent.ACTION_SEND -> @Suppress("DEPRECATION") (intent.getParcelableExtra(Intent.EXTRA_STREAM) as? Uri)
-    else -> null
-  }
+  private fun docUri(intent: Intent?): Uri? = MainActivity.sentDoc(intent)
 
   // ------------------------------------------------------------ opening
 
@@ -193,8 +199,11 @@ class PaginautPlugin(private val activity: Activity) : Plugin(activity) {
     val read = prefetch
     pending = null
     prefetch = null
+    val restored = restoring
+    restoring = false
+    uri?.let { MainActivity.markTaken(activity, it) }
     when {
-      uri == null -> invoke.resolve(JSObject())
+      uri == null -> invoke.resolve(if (restored) JSObject().put("restored", true) else JSObject())
       read == null -> copyThenResolve(invoke, uri)
       // On the same thread as the reading, after it: done by the time this runs.
       else -> io.execute {

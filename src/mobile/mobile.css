@@ -231,7 +231,7 @@ input { font: inherit; }
 .report-sheet .report-part .switch { flex: none; margin-top: 2px; }
 .report-sheet .report-part { align-items: flex-start; }
 .report-sheet .report-part .row-label small { display: block; margin-top: 3px; font-size: 12.5px; color: var(--tx3, var(--tx2)); line-height: 1.4; }
-.report-sheet .report-text { margin: 0; max-height: 40vh; overflow: auto; padding: 10px; border-radius: 10px; background: var(--hover); font: 11px/1.45 monospace; white-space: pre; user-select: text; }
+.report-sheet .report-text { margin: 0; max-height: 40vh; overflow: auto; padding: 10px; border-radius: 10px; background: var(--hover); font: 11px/1.45 monospace; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
 .report-sheet .report-crash { margin: 0; padding: 10px 12px; border-radius: 10px; background: var(--hover); font-size: 14px; color: var(--tx); }
 .report-sheet .link-row:disabled .row-label { opacity: 0.45; }
 

@@ -1113,10 +1113,11 @@ signature, left open by choice (it needs latest.json signed at every release). M
       inserted pages don't drag their whole file along; Save as Word streams its pictures (Zip64 past 4 GB)
 - [x] Settings › Read aloud (Windows) points to the English (India) speech pack (Heera, Ravi): Piper still has no
       Indian English voice
-- [ ] Android 0.6.7: a file sent from another app on a cold start still failed at random on a phone (reported
+- [x] Android 0.6.7: a file sent from another app on a cold start still failed at random on a phone (reported
       2026-11-21): now asked for up to about 8 seconds, once more when the page takes it, with "Opening…" shown.
       Opens on a cold start on the Pixel 9 emulator (6 of 6); to check on a phone with Gmail and WhatsApp (BUGS.md,
-      open). The engine-crash suite (tools/android-engine-test.sh) needs a debug build and wasn't run
+      open). The engine-crash suite (tools/android-engine-test.sh) needs a debug build and wasn't run.
+      Cause found and fixed in Android 0.6.10 (BUGS.md): Android had ended Paginaut in the background
 
 ## 0.9.11 (Windows, Linux) and Android 0.6.6: the fixes in BUGS.md, tools in the right pane
 Built 2026-11-09: release/v0.9.11 has the Windows installer (+ .sig, latest.json, addons.json), the Linux .deb and

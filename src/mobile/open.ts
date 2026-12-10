@@ -116,11 +116,23 @@ export async function openPicked(p: Picked, quiet = false): Promise<boolean> {
     at: Date.now(),
   });
   doc.value = { info, name, uri, path: p.path, rec, inPlace: p.inPlace };
+  remember(OPEN_NOW, rec);
   // A new copy may take the cache over its size.
   if (p.kept) void tidyCache(p.path);
   // One history entry for the reader, replaced (not stacked) when another file opens from it.
   if (!wasOpen) pushLayer(closeCurrent);
   return true;
+}
+
+/** The record of the document open now, kept so it comes back when Android ends the app in the background. */
+const OPEN_NOW = "paginaut.m.openNow";
+function remember(key: string, value: string | null) {
+  try {
+    if (value === null) localStorage.removeItem(key);
+    else localStorage.setItem(key, value);
+  } catch {
+    // Storage full or refused: only the reopening after a restart is lost.
+  }
 }
 
 /** The place a document opened at (the viewer reads it once it's laid out). */
@@ -142,6 +154,7 @@ export function closeCurrent() {
   stopReading();
   releaseAnalysis(d.info.docId);
   doc.value = null;
+  remember(OPEN_NOW, null);
   sheet.value = null;
   searching.value = false;
   void api
@@ -166,26 +179,33 @@ export async function pickAndOpen() {
   }
 }
 
-export async function openRecent(r: ReadRecord) {
+/** `quiet`: if it can't be opened, the library stays as it is, unexplained (bringing the app back). */
+export async function openRecent(r: ReadRecord, quiet = false) {
   busy.value = "Opening…";
   try {
     const p = await native.reopen(r.uris[0]);
     busy.value = null;
-    await openPicked(p);
+    await openPicked(p, quiet);
   } catch (e) {
     busy.value = null;
     // The source is gone or no longer readable: the cached copy may still be there.
     if (r.copy && (await openPicked({ path: r.copy, name: r.name, uri: r.uris[0], kept: true, fp: r.fp }, true))) return;
     const msg = errorText(e);
+    if (quiet) return;
     say(msg);
     // Gone, or no longer Paginaut's to open (PaginautPlugin.copyThenResolve): off Recent. Where you
-    // were is kept, for when the file comes back.
+    // were is kept, for when the file comes back. (Not when bringing the app back: nothing was asked, nothing said.)
     if (/isn't there any more|can no longer open/.test(msg) && recordById(r.id)) unlist(r.id);
   }
 }
 
+/** The first check since the page started (it says whether Android brought the app back). */
+let firstCheck = true;
+
 /** Files sent by other apps: at start, and whenever the app comes back to the front. */
 export async function checkIntent() {
+  const first = firstCheck;
+  firstCheck = false;
   // A sent file can take seconds to arrive (its app's provider still starting): said, rather than the shelf
   // showing as if nothing was sent. (Not for an answer that comes at once: nothing sent.)
   const slow = window.setTimeout(() => (busy.value = "Opening…"), 300);
@@ -193,10 +213,22 @@ export async function checkIntent() {
     const p = await native.takeIntent();
     window.clearTimeout(slow);
     busy.value = null;
+    // A fresh start (not brought back): what was open last time was closed by Android or by swiping Paginaut
+    // away, not left open now, so a later restore mustn't bring it back.
+    if (first && !p.restored) remember(OPEN_NOW, null);
     if (p.path) await openPicked(p);
+    else if (p.restored) {
+      // Android ended the app in the background and it's back: the file another app lent it then can't be read
+      // again from there, so what was open opens from Recent (its kept copy, where it was), as if never closed.
+      const id = localStorage.getItem(OPEN_NOW);
+      const r = id ? recordById(id) : undefined;
+      remember(OPEN_NOW, null);
+      if (r && !doc.value) await openRecent(r, true);
+    }
   } catch (e) {
     window.clearTimeout(slow);
     busy.value = null;
+    if (first) remember(OPEN_NOW, null);
     say(errorText(e));
   }
 }

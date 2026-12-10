@@ -5,9 +5,11 @@
 //!
 //! The page is the user's file but its scripts are not trusted: the window's label matches no capability, and a
 //! `file:` page counts as remote to Tauri, so it can't call any command; it can't open windows, download, or go to
-//! another page. Unless `online`, nothing it asks of the internet is fetched (Windows: the window is put offline
-//! through DevTools, its cache unused; Linux: its own browser context with a proxy that goes nowhere), so a saved page doesn't tell
-//! a web server it was opened.
+//! another page (not even another file beside it: a page could otherwise send the window to a private file of yours
+//! and have that printed). Unless `online`, nothing it asks of the internet is fetched (Windows: every web request,
+//! its frames' and workers' too, is answered "blocked" before it leaves, and the window is put offline through
+//! DevTools as well, its cache unused; Linux: its own browser context with a proxy that goes nowhere), so a saved page
+//! doesn't tell a web server it was opened.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{channel, Sender};
@@ -35,8 +37,23 @@ enum Step {
 }
 
 /// Whether the hidden window may go to `url`: the page itself and the blank page it starts on, nothing else.
-fn allowed(url: &Url) -> bool {
-    matches!(url.scheme(), "file" | "about" | "data" | "blob")
+fn allowed(url: &Url, page: &Url) -> bool {
+    url.as_str() == "about:blank" || same_file(url, page)
+}
+
+/// Whether two `file:` addresses name the same file, however the engine spelled them (percent-encoding, the drive
+/// letter's case; Windows names ignore case).
+fn same_file(a: &Url, b: &Url) -> bool {
+    if a.scheme() != "file" || b.scheme() != "file" {
+        return false;
+    }
+    match (a.to_file_path(), b.to_file_path()) {
+        #[cfg(windows)]
+        (Ok(x), Ok(y)) => x.to_string_lossy().to_lowercase() == y.to_string_lossy().to_lowercase(),
+        #[cfg(not(windows))]
+        (Ok(x), Ok(y)) => x == y,
+        _ => false,
+    }
 }
 
 /// Makes `out` (a PDF) from the web page `path`, laid out by the browser engine. `online`: pictures, styles and
@@ -50,7 +67,7 @@ pub async fn print(app: &AppHandle, path: &str, out: &str, online: bool) -> Resu
     let label = format!("{LABEL}{}", NEXT.fetch_add(1, Ordering::Relaxed));
     let (tx, rx) = channel::<Step>();
     let loaded = tx.clone();
-    let want = page.clone();
+    let (want, stay) = (page.clone(), page.clone());
     #[allow(unused_mut)]
     let mut b = WebviewWindowBuilder::new(app, &label, WebviewUrl::External(Url::parse("about:blank").unwrap()))
         .title("Paginaut web page")
@@ -59,18 +76,20 @@ pub async fn print(app: &AppHandle, path: &str, out: &str, online: bool) -> Resu
         .skip_taskbar(true)
         // Screen layout before printing: a page about as wide as A4 at 96 dpi.
         .inner_size(794.0, 1123.0)
-        .on_navigation(allowed)
+        .on_navigation(move |u| allowed(u, &stay))
         .on_new_window(|_, _| NewWindowResponse::Deny)
         .on_download(|_, _| false)
         .on_page_load(move |_, p| {
-            if p.event() == PageLoadEvent::Finished && p.url().path() == want.path() {
+            if p.event() == PageLoadEvent::Finished && same_file(p.url(), &want) {
                 let _ = loaded.send(Step::Loaded);
             }
         });
     #[cfg(target_os = "linux")]
     {
-        // Its own context (cookies, cache and the proxy stay with it), in the temp folder.
-        b = b.data_directory(std::env::temp_dir().join("paginaut-webpdf"));
+        // Its own context (cookies, cache and the proxy stay with it), in the temp folder (private to the user,
+        // lib.rs private_temp). One per mode: WebKit keeps a context's proxy for every page built on it, so an
+        // online conversion beside an offline one (another window) must not share the offline one's.
+        b = b.data_directory(std::env::temp_dir().join(if online { "paginaut-webpdf-online" } else { "paginaut-webpdf" }));
         if !online {
             b = b.proxy_url(Url::parse("http://127.0.0.1:9").unwrap());
         }
@@ -127,7 +146,15 @@ fn prepare(win: &tauri::WebviewWindow, online: bool) -> Result<(), String> {
     }
     let (tx, rx) = channel::<Result<(), String>>();
     win.with_webview(move |w| match unsafe { w.controller().CoreWebView2() } {
-        Ok(core) => devtools(core, calls, tx),
+        Ok(core) => {
+            if !online {
+                if let Err(e) = unsafe { block_web(&core, &w.environment()) } {
+                    let _ = tx.send(Err(e.to_string()));
+                    return;
+                }
+            }
+            devtools(core, calls, tx)
+        }
         Err(e) => {
             let _ = tx.send(Err(e.to_string()));
         }
@@ -136,6 +163,42 @@ fn prepare(win: &tauri::WebviewWindow, online: bool) -> Result<(), String> {
     rx.recv_timeout(Duration::from_secs(10))
         .map_err(|_| "The browser engine didn't answer.".to_string())?
         .map_err(|e| format!("Couldn't keep the page offline: {e}"))
+}
+
+/// Answers every web request of the page, its frames (a site in an iframe runs in a process of its own, which
+/// DevTools' offline doesn't reach) and its workers with "blocked", before it leaves the computer. `file:` requests
+/// (the page and the files beside it) aren't touched.
+#[cfg(windows)]
+unsafe fn block_web(
+    core: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2,
+    env: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment,
+) -> windows_core::Result<()> {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2_22, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL, COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL,
+    };
+    use webview2_com::WebResourceRequestedEventHandler;
+    use windows_core::{Interface, HSTRING, PWSTR};
+    let env = env.clone();
+    let handler = WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
+        let Some(args) = args else { return Ok(()) };
+        let mut uri = PWSTR::null();
+        args.Request()?.Uri(&mut uri)?;
+        let text = webview2_com::take_pwstr(uri);
+        let scheme = text.split(':').next().unwrap_or("").to_ascii_lowercase();
+        if matches!(scheme.as_str(), "http" | "https" | "ws" | "wss" | "ftp") {
+            let blocked = env.CreateWebResourceResponse(None, 403, &HSTRING::from("Blocked"), &HSTRING::new())?;
+            args.SetResponse(&blocked)?;
+        }
+        Ok(())
+    }));
+    let mut token = 0i64;
+    core.add_WebResourceRequested(&handler, &mut token)?;
+    let all = HSTRING::from("*");
+    match core.cast::<ICoreWebView2_22>() {
+        Ok(c) => c.AddWebResourceRequestedFilterWithRequestSourceKinds(&all, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL, COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL),
+        // An older WebView2: the page and its same-process frames (DevTools' offline still covers the page).
+        Err(_) => core.AddWebResourceRequestedFilter(&all, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL),
+    }
 }
 
 /// Makes the DevTools `calls` one after another; `done` hears the first error or, at the end, Ok.
@@ -209,7 +272,9 @@ fn start_print(win: &tauri::WebviewWindow, out: &str, tx: Sender<Step>) -> Resul
         use webkit2gtk::{PrintOperation, PrintOperationExt};
         let op = PrintOperation::new(&w.inner());
         let settings = gtk::PrintSettings::new();
-        settings.set_printer("Print to File");
+        // GTK's file printer, by the name GTK gives it in the user's language ("In Datei drucken"…): WebKit looks the
+        // printer up by name, and the English one isn't there on other desktops.
+        settings.set_printer(&gtk::glib::dgettext(Some("gtk30"), "Print to File"));
         settings.set("output-file-format", Some("pdf"));
         settings.set("output-uri", Some(&uri));
         let setup = gtk::PageSetup::new();
@@ -248,11 +313,16 @@ mod tests {
 
     #[test]
     fn stays_on_the_page() {
-        for ok in ["file:///C:/a/page.html", "about:blank", "data:text/html,x"] {
-            assert!(allowed(&Url::parse(ok).unwrap()), "{ok}");
+        #[cfg(windows)]
+        let (page, same, other) = ("file:///C:/a/My%20page.html", "file:///c:/A/my%20PAGE.html#top", "file:///C:/Users/me/.ssh/id_rsa");
+        #[cfg(not(windows))]
+        let (page, same, other) = ("file:///home/me/My%20page.html", "file:///home/me/My%20page.html#top", "file:///home/me/.ssh/id_rsa");
+        let page = Url::parse(page).unwrap();
+        for ok in [page.as_str(), same, "about:blank"] {
+            assert!(allowed(&Url::parse(ok).unwrap(), &page), "{ok}");
         }
-        for no in ["https://example.com/", "http://127.0.0.1/", "ftp://x/", "tauri://localhost/"] {
-            assert!(!allowed(&Url::parse(no).unwrap()), "{no}");
+        for no in [other, "data:text/html,x", "blob:null/1", "https://example.com/", "http://127.0.0.1/", "ftp://x/", "tauri://localhost/"] {
+            assert!(!allowed(&Url::parse(no).unwrap(), &page), "{no}");
         }
     }
 }

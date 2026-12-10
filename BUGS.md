@@ -84,7 +84,7 @@ from the "Report a problem" form (labels bug and from-app), with only the parts 
 
 ### Android (0.6.6; reported again 2026-11-21, on a phone)
 
-- [ ] Opening a PDF from another app while Paginaut isn't running still fails at random: sometimes it opens,
+- [x] Opening a PDF from another app while Paginaut isn't running still fails at random: sometimes it opens,
       sometimes "This file isn't there any more (moved or deleted)". The 0.6.6 fix (read at once, asked again
       once 0.7 s later; see Fixed below) made it rarer, not gone.
       Likely: the sending app's provider (Gmail, WhatsApp hand attachments over through their own) answers "not
@@ -96,6 +96,42 @@ from the "Report a problem" form (labels bug and from-app), with only the parts 
       WhatsApp, Paginaut closed, several times each. If it still fails, the next thing to look at is whether
       Android's grant for the file reaches Paginaut on those starts (a SecurityException would say "can no
       longer open", not "isn't there", so the message points at the provider)
+      Found 2026-12-10 (Android 0.6.10): it failed when Android had ended Paginaut in the background while it was
+      still in Recent apps. Android then builds the activity again with its first intent (the file opened back
+      then, whose permission has ended) and hands the new one over before PaginautPlugin has loaded, so the plugin
+      never heard of it and read the old file instead. Reproduced on the Pixel 9 emulator with 0.6.9 (am kill, the
+      first file deleted, a second one sent: "isn't there any more", the second never opens).
+      Fixed: MainActivity.onNewIntent keeps the new intent as the activity's own (setIntent), and a start that
+      brings back an ended app (saved state, or launched from history) doesn't take its first intent as newly sent
+- [x] Android: back to Paginaut long after leaving it with Home (Android had ended it), "Opening…" for about
+      8 seconds and then "This file isn't there any more" (or "can no longer open"), when the file had come from
+      another app: the same first intent read again. Fixed: not read again (above); the document that was open
+      opens again from Recent, from its kept copy, where you were (src/mobile/open.ts OPEN_NOW, quietly)
+- [x] Android: the error log missed the errors seen on screen from Android's side (a sent file that couldn't be
+      opened, reopening from Recent, sharing, printing): only engine errors and crashes were in it. Fixed: those
+      commands' failures are logged too (src/mobile/native.ts LOGGED)
+
+### Code review of Android 0.6.10 and web pages to PDF (2026-12-10; all fixed and checked the same day)
+
+- [x] Android: a restore could open a document from an earlier session (the "open now" note outlived swiping the
+      app away); now cleared on every fresh start (open.ts checkIntent, first check)
+- [x] Android: a launcher's own intent (no file) cleared the restore; only an intent with a file counts now
+      (MainActivity.onNewIntent, sentDoc)
+- [x] Android: a file sent just before Android ended the app was dropped on restore; the files the page took are
+      remembered (the last 32, MainActivity.markTaken), and one never taken still opens. (Remembering only the last
+      one brought the original bug back when a second file had come since: caught on the emulator.)
+- [x] Android: the shelf's background cover reading no longer logs (native.reopenQuiet), so it can't fill the log's
+      limit; a quiet restore no longer takes a document off Recent
+- [x] Web pages to PDF: the hidden window may only show the page itself (a page could send it to a private file of
+      yours, printed instead); load is matched by file, not by the URL's spelling (webpdf.rs allowed, same_file)
+- [x] Web pages to PDF, Windows: offline also answers every web request "blocked" before it leaves, a cross-site
+      iframe's and workers' included (DevTools' offline doesn't reach other processes). Checked: offline, a local
+      server saw no request from a page with an image, a fetch and a cross-site iframe; online it saw all four
+- [x] Web pages to PDF, Linux: GTK's file printer by its translated name (glib dgettext "gtk30"); an online and an
+      offline conversion at once no longer share one WebKit context (its proxy stays with it). Not tried on a
+      non-English desktop (WSL has no GTK translations)
+- [x] Web pages to PDF: the last Paginaut window closing ends a conversion's hidden window, so Paginaut doesn't run
+      on with nothing on screen (appwindows.rs; not tried by hand)
 
 ### Code review, whole codebase (found 2026-11-13; read from the code, none checked by running yet)
 

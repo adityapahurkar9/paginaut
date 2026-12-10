@@ -1,7 +1,8 @@
 // Android's side (PaginautPlugin.kt, through src-tauri/src/mobile.rs): files, sharing, printing, system bars.
-import { invoke } from "@tauri-apps/api/core";
+import { invoke as call, type InvokeArgs } from "@tauri-apps/api/core";
 import { appCacheDir } from "@tauri-apps/api/path";
 import { api } from "../api";
+import { logFailure } from "../errors";
 import type { BookMeta, ShelfItem } from "./shelf";
 
 /** A document ready for the engine; empty when nothing was picked or sent. */
@@ -18,6 +19,8 @@ export interface Picked {
   kept?: boolean;
   /** Its contents' fingerprint ("" if it couldn't be read). */
   fp?: string;
+  /** (takeIntent, nothing sent) The app was brought back after Android ended it in the background. */
+  restored?: boolean;
 }
 
 /** What the app keeps and can reach. */
@@ -33,11 +36,23 @@ export interface Storage {
   allFiles: boolean;
 }
 
+/** Android's commands whose failures you see on screen (a file that couldn't be opened, shared or printed): they go to
+ *  the error log as well, like the engine's (api.ts LOGGED). */
+const LOGGED = new Set(["pick_file", "take_intent", "reopen", "share", "share_text", "share_report", "print", "pick_books", "add_folder"]);
+
+function invoke<T>(cmd: string, args?: InvokeArgs): Promise<T> {
+  const p = call<T>(cmd, args);
+  return LOGGED.has(cmd) ? p.catch((e) => { logFailure(cmd, e); throw e; }) : p;
+}
+
 export const native = {
   pickFile: () => invoke<Picked>("pick_file"),
   /** A file another app sent ("Open with", Share), once. */
   takeIntent: () => invoke<Picked>("take_intent"),
   reopen: (uri: string) => invoke<Picked>("reopen", { uri }),
+  /** `reopen` for reading in the background (the shelf's covers): a book that won't open is expected there, and
+   *  isn't logged (it would fill the log, and its limit, with errors nobody saw). */
+  reopenQuiet: (uri: string) => call<Picked>("reopen", { uri }),
   /** `source`: where it came from, shared instead when the file is read in place. */
   share: (path: string, source?: string) => invoke<void>("share", { path, source }),
   /** Lets go of a file read in place once its document has closed. */
