@@ -934,7 +934,11 @@ themselves (docs/PLAY-DATA-SAFETY.md stays "no data collected").
 - [ ] On Linux, tried in the running app (WebKitGTK): the pane, the crash offer, the issue form filled in
 
 ## 0.9.19 (Windows, Linux): web pages to PDF at browser quality, Paginaut in Open with for web pages
-Not built yet (2026-12-01).
+Built 2026-12-10 (release/v0.9.19: Windows installer + .sig, latest.json, addons.json, Linux .deb + AppImage) and
+published as the latest GitHub release. Includes the 2026-12-10 code review fixes (BUGS.md): the hidden window
+stays on its own page, Windows also blocks every web request (a cross-site iframe's too: none reached a local test
+server offline, all four did online), Linux finds GTK's file printer by its translated name and keeps online and
+offline contexts apart, the last window closing ends a hidden conversion.
 - [x] Convert › Files to PDF: each web page (.html, .htm, .xhtml) has "Paginaut (light, simple pages)" (MuPDF's own
       layout, as before, the default) or "Browser quality" (src-tauri/src/webpdf.rs): a hidden window of the engine
       the app already runs on (WebView2 on Windows, WebKitGTK on Linux) loads the page with its scripts, modern CSS
