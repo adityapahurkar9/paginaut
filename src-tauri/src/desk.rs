@@ -1496,16 +1496,23 @@ pub async fn update_check(app: tauri::AppHandle) -> Res<crate::update::Checked> 
     .await
 }
 
-/// The installer downloaded and checked by update_install, until update_run starts it.
-static UPDATE_READY: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
+/// The installer downloaded and checked by update_install (its version, and where it is), until update_run starts it.
+static UPDATE_READY: Mutex<Option<(String, std::path::PathBuf)>> = Mutex::new(None);
+/// The installer runs (apt waits for a password): it isn't started twice.
+static UPDATE_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The new version is installed: the program update_restart starts once this one has gone.
+static UPDATE_RESTART: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
 
 /// Downloads the newer version found by the check and checks its signature. Nothing is started: the download
 /// takes minutes, in which documents may be changed, so the page looks at them again and then calls update_run.
 #[tauri::command]
 pub async fn update_install(on_event: Channel<DownloadEvent>) -> Res<()> {
-    if UPDATE_READY.lock().as_ref().is_some_and(|p| p.exists()) {
+    // The one here already, unless a check since then found a newer version.
+    let version = crate::update::found_version().ok_or("Check for updates first.")?;
+    if UPDATE_READY.lock().as_ref().is_some_and(|(v, p)| *v == version && p.exists()) {
         return Ok(());
     }
+    *UPDATE_READY.lock() = None;
     let dir = std::env::temp_dir().join("Paginaut update");
     // Installers from earlier updates (and a stopped download) go first: only the new one is kept.
     let _ = std::fs::remove_dir_all(&dir);
@@ -1519,26 +1526,54 @@ pub async fn update_install(on_event: Channel<DownloadEvent>) -> Res<()> {
         })
     })
     .await?;
-    *UPDATE_READY.lock() = Some(installer);
+    *UPDATE_READY.lock() = Some((version, installer));
     Ok(())
 }
 
-/// Starts the downloaded installer and quits. False when Paginaut stays open (Linux's .deb: the software installer
-/// takes over). The calling window has just checked its own tabs; the other windows are checked here, now and not
-/// before the download, since quitting closes them too.
+/// Starts the downloaded installer. "quit": Paginaut is quitting, and the installer starts the new one (Windows).
+/// "installed": the new version is in place (Linux); it takes a restart, which the page asks for once nothing is
+/// unsaved (update_restart), as documents can be changed while apt works. "handed": the software installer took it
+/// over. The calling window has just checked its own tabs; the other windows are checked here, now and not before
+/// the download, since quitting closes them too.
 #[tauri::command]
-pub async fn update_run(window: tauri::WebviewWindow) -> Res<bool> {
+pub async fn update_run(window: tauri::WebviewWindow) -> Res<&'static str> {
+    use std::sync::atomic::Ordering;
     let app = window.app_handle().clone();
     if crate::appwindows::others_dirty(&app, window.label()) {
         return Err("Another Paginaut window has unsaved changes: save or close them, then choose Install again.".into());
     }
-    let installer = UPDATE_READY.lock().clone().filter(|p| p.exists()).ok_or("The update isn't downloaded yet.")?;
-    // (On Linux this waits for apt, after the password prompt.)
-    if blocking(move || crate::update::run_installer(&installer)).await? {
-        app.exit(0);
-        return Ok(true);
+    let (_, installer) = UPDATE_READY.lock().clone().filter(|(_, p)| p.exists()).ok_or("The update isn't downloaded yet.")?;
+    if UPDATE_RUNNING.swap(true, Ordering::AcqRel) {
+        return Err("The update is already being installed.".into());
     }
-    Ok(false)
+    // (On Linux this waits for apt, after the password prompt.)
+    let ran = blocking(move || crate::update::run_installer(&installer)).await;
+    UPDATE_RUNNING.store(false, Ordering::Release);
+    Ok(match ran? {
+        crate::update::Ran::Quit => {
+            app.exit(0);
+            "quit"
+        }
+        crate::update::Ran::Installed(program) => {
+            *UPDATE_RESTART.lock() = Some(program);
+            "installed"
+        }
+        crate::update::Ran::HandedOver => "handed",
+    })
+}
+
+/// Quits and starts the version update_run installed. The calling window has just checked its own tabs; false, and
+/// nothing happens, when another window has unsaved changes.
+#[tauri::command]
+pub fn update_restart(window: tauri::WebviewWindow) -> Res<bool> {
+    let app = window.app_handle();
+    if crate::appwindows::others_dirty(app, window.label()) {
+        return Ok(false);
+    }
+    let program = UPDATE_RESTART.lock().clone().ok_or("The update isn't installed yet.")?;
+    crate::update::restart_after_exit(&program)?;
+    app.exit(0);
+    Ok(true)
 }
 
 #[tauri::command]
@@ -1774,8 +1809,13 @@ pub fn piper_voices(piper: State<'_, crate::piper::Voices>) -> Vec<crate::piper:
 pub async fn piper_download(piper: State<'_, crate::piper::Voices>, id: String, on_event: Channel<DownloadEvent>) -> Res<()> {
     let piper = piper.inner().clone();
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    if crate::piper::DOWNLOADS.lock().insert(id.clone(), stop.clone()).is_some() {
-        return Err("That voice is already downloading.".into());
+    {
+        // One download of a voice at a time; the running one keeps its stop switch.
+        let mut running = crate::piper::DOWNLOADS.lock();
+        if running.contains_key(&id) {
+            return Err("That voice is already downloading.".into());
+        }
+        running.insert(id.clone(), stop.clone());
     }
     let key = id.clone();
     let res = blocking(move || {

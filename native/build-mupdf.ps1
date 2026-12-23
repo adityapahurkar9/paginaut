@@ -105,6 +105,22 @@ $new = "flush_actualtext(ctx, dev, actualtext, i, i + (int)fz_utflen(actualtext)
 if ($src.Contains($old)) { Set-Content $stext $src.Replace($old, $new) -NoNewline }
 elseif (-not $src.Contains($new)) { Write-Warning "stext-device.c changed: check ActualText is still counted in letters" }
 
+# Judging the changes after a signature marks objects in a table as long as the file's own list of them, by numbers
+# taken from references that can point past its end: a signed file could write outside the table (and crash the app).
+# Such a mark now goes nowhere, except one for a change that isn't allowed, which counts against the signature still.
+$xref = Join-Path $root "source\pdf\pdf-xref.c"
+$src = Get-Content $xref -Raw
+if (-not $src.Contains("mark_change(")) {
+  $at = "} pdf_changes;`n"
+  $writes = [regex]"changes->obj_changes\[(pdf_to_num\(ctx, nobj\)|obj_num|acroform_num)\] \|= (\w+);"
+  if (-not $src.Contains($at) -or $writes.Matches($src).Count -ne 12) { throw "pdf-xref.c changed: the pdf_changes patch needs another look" }
+  $fn = "`n/* Paginaut: marks object num, which can be one the file doesn't have. */`nstatic void`nmark_change(pdf_changes *changes, int num, int flag)`n{`n" +
+    "`tif (num >= 0 && num < changes->num_obj)`n`t`tchanges->obj_changes[num] |= flag;`n" +
+    "`telse if (flag == FIELD_CHANGE_INVALID && changes->num_obj > 1)`n`t`tchanges->obj_changes[1] |= flag;`n}`n"
+  $src = $writes.Replace($src, 'mark_change(changes, $1, $2);').Replace($at, $at + $fn)
+  Set-Content $xref $src -NoNewline
+}
+
 $env:CL = "/MP /DTOFU_CJK"
 $target = if ($Clean) { "libmupdf:Rebuild" } else { "libmupdf" }
 & $msbuild (Join-Path $root "platform\win32\mupdf.sln") "/target:$target" `

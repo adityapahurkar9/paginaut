@@ -2112,15 +2112,25 @@ static page_label *read_labels(fz_context *ctx, pdf_document *doc, pdf_obj *tree
  * files continue the page before them. A page from another range starts that
  * range's numbering again, also when its style and prefix are the same as the
  * range before (two reports in one file, each numbered from 1, stay two: by
- * style alone the second ran on as 50, 51, 52 once any page was moved or deleted). */
+ * style alone the second ran on as 50, 51, 52 once any page was moved or deleted).
+ * Coming back to a range (a page of another one was moved into it) carries on
+ * from the last page shown of it: 1, 2, 3, ii, 4, 5. */
 static void write_labels(fz_context *ctx, pdf_obj *root, const page_label *old, int file_pages, const int *order, int count)
 {
 	pdf_obj *tree = pdf_dict_put_dict(ctx, root, PDF_NAME(PageLabels), 1);
 	pdf_obj *nums = pdf_dict_put_array(ctx, tree, PDF_NAME(Nums), 8);
 	page_label prev = { NULL, "", 0, -1, 1 };
+	/* Per range (the pages before any range count as one): the number its run began at, and the last one given. */
+	struct { int seen, start, last; } *runs = NULL;
+	int nruns = 1;
+	for (int k = 0; k < count; k++)
+		nruns = fz_maxi(nruns, old[order[k]].range + 2);
+	runs = fz_calloc(ctx, nruns, sizeof *runs);
+	fz_try(ctx)
 	for (int k = 0; k < count; k++)
 	{
 		page_label l = old[order[k]];
+		int own = l.value;
 		int added = order[k] >= file_pages;
 		int same = k > 0 && (added || (l.range == prev.range && pdf_name_eq(ctx, l.style, prev.style) && !strcmp(l.prefix, prev.prefix)));
 		if (same)
@@ -2133,11 +2143,20 @@ static void write_labels(fz_context *ctx, pdf_obj *root, const page_label *old, 
 		}
 		else
 		{
-			/* The first page shown of its range: the range's own first number, unless the page is the range's
-			 * first as it was (then it's that already). After the first page of all, as before: its own number. */
-			if (k > 0)
-				l.value = l.first;
+			/* The first page shown of its range: the range's own first number. The first page of all keeps its own
+			 * number (a file that starts at page 5 says so). A range come back to carries on, unless the page is
+			 * from before the one it began at (page 7 moved to the very front, then 1, 2, 3). */
+			int r = l.range + 1;
 			pdf_obj *d;
+			if (runs[r].seen && own >= runs[r].start)
+				l.value = runs[r].last + 1;
+			else
+			{
+				if (k > 0)
+					l.value = l.first;
+				runs[r].seen = 1;
+				runs[r].start = l.value;
+			}
 			pdf_array_push_int(ctx, nums, k);
 			d = pdf_array_push_dict(ctx, nums, 3);
 			if (l.style)
@@ -2147,8 +2166,13 @@ static void write_labels(fz_context *ctx, pdf_obj *root, const page_label *old, 
 			if (l.value != 1)
 				pdf_dict_put_int(ctx, d, PDF_NAME(St), l.value);
 		}
+		runs[l.range + 1].last = l.value;
 		prev = l;
 	}
+	fz_always(ctx)
+		fz_free(ctx, runs);
+	fz_catch(ctx)
+		fz_rethrow(ctx);
 }
 
 /* A field (or any of its kids) has a widget on a kept page. Kids that don't are dropped. */
@@ -8285,20 +8309,604 @@ static void sig_limits(fz_context *ctx, pdf_obj *field, pdf_obj *v, int *mdp, in
 	}
 }
 
+/* ---- Whether what the pages show was changed after a signature: pages added, removed, moved, turned or cropped, their
+ * content, or the layers shown. MuPDF's own judgement (pdf_validate_signature) can't say: it counts any added comment,
+ * and the field of a second signature, as a change.
+ *
+ * The file as it was signed (its first bytes, up to the signature's end) and the whole file as it is now are each opened
+ * as a document of their own, and what their pages draw with is compared, object by object. Nothing is concluded from
+ * what an update lists or where it lies in the file: a file can be made to say anything there. An answer of "same" means
+ * everything was read in both and found equal; whatever can't be read or followed is SIG_UNKNOWN, never "same".
+ * Comments and form fields (/Annots) are left out: those may be added to a signed document. */
+
+enum { SIG_SAME, SIG_CHANGED, SIG_UNKNOWN };
+
+/* The first `end` bytes of a file, as a stream. */
+typedef struct
+{
+	fz_stream *chain;
+	int64_t at, end;
+	unsigned char buffer[16384];
+} part_stream;
+
+static int next_part(fz_context *ctx, fz_stream *stm, size_t max)
+{
+	part_stream *s = stm->state;
+	size_t n = sizeof s->buffer;
+	(void)max;
+	if ((int64_t)n > s->end - s->at)
+		n = s->end > s->at ? (size_t)(s->end - s->at) : 0;
+	if (n)
+	{
+		fz_seek(ctx, s->chain, s->at, SEEK_SET);
+		n = fz_read(ctx, s->chain, s->buffer, n);
+	}
+	stm->rp = s->buffer;
+	stm->wp = s->buffer + n;
+	s->at += (int64_t)n;
+	stm->pos = s->at;
+	return n ? *stm->rp++ : EOF;
+}
+
+static void seek_part(fz_context *ctx, fz_stream *stm, int64_t offset, int whence)
+{
+	part_stream *s = stm->state;
+	(void)ctx;
+	if (whence == SEEK_END)
+		offset += s->end;
+	s->at = offset < 0 ? 0 : offset > s->end ? s->end : offset;
+	stm->pos = s->at;
+	stm->rp = stm->wp = s->buffer;
+}
+
+static void drop_part(fz_context *ctx, void *state)
+{
+	fz_drop_stream(ctx, ((part_stream *)state)->chain);
+	fz_free(ctx, state);
+}
+
+/* The first `end` bytes of `doc`'s file, opened on their own. Throws when they don't read as a whole, sound file. */
+static pdf_document *open_part(fz_context *ctx, pdf_document *doc, int64_t end)
+{
+	part_stream *s = fz_malloc_struct(ctx, part_stream);
+	fz_stream *stm = NULL;
+	pdf_document *part = NULL;
+	fz_var(part);
+	s->chain = fz_keep_stream(ctx, doc->file);
+	s->end = end;
+	stm = fz_new_stream(ctx, s, next_part, drop_part);
+	stm->seek = seek_part;
+	fz_try(ctx)
+		part = pdf_open_document_with_stream(ctx, stm);
+	fz_always(ctx)
+		fz_drop_stream(ctx, stm);
+	fz_catch(ctx)
+		fz_rethrow(ctx);
+	if (part->repair_attempted)
+	{
+		pdf_drop_document(ctx, part);
+		fz_throw(ctx, FZ_ERROR_FORMAT, "damaged file");
+	}
+	/* From here on a repair is an error: it would mix the file's versions. */
+	part->throw_on_repair++;
+	/* A password was given for the open document: its key opens this too. Lent (see drop_doc_part). */
+	if (part->crypt && !pdf_authenticate_password(ctx, part, "") && doc->crypt)
+	{
+		pdf_drop_crypt(ctx, part->crypt);
+		part->crypt = doc->crypt;
+	}
+	return part;
+}
+
+static void drop_doc_part(fz_context *ctx, pdf_document *doc, pdf_document *part)
+{
+	if (!part)
+		return;
+	if (part->crypt == doc->crypt)
+		part->crypt = NULL;
+	pdf_drop_document(ctx, part);
+}
+
+/* A page with what it inherits. All are borrowed from the document, which keeps its objects while it's open. */
+typedef struct
+{
+	pdf_obj *obj, *res, *media, *crop, *rotate;
+} shown_page;
+
+typedef struct
+{
+	int n, cap;
+	shown_page *v;
+	unsigned char *mark; /* per object: part of the page tree (1), or a page (2) */
+	int marks;
+} shown_pages;
+
+static void push_shown(fz_context *ctx, shown_page **v, int *n, int *cap, shown_page p)
+{
+	if (*n == *cap)
+	{
+		int more = *cap ? *cap * 2 : 64;
+		*v = fz_realloc_array(ctx, *v, more, shown_page);
+		*cap = more;
+	}
+	(*v)[(*n)++] = p;
+}
+
+static void drop_shown(fz_context *ctx, shown_pages *s)
+{
+	fz_free(ctx, s->v);
+	fz_free(ctx, s->mark);
+}
+
+/* All the pages of `doc`, in order: every one its tree lists, whatever /Count says. */
+static void shown_walk(fz_context *ctx, pdf_document *doc, shown_pages *out)
+{
+	shown_page *todo = NULL, top = { 0 };
+	int n = 0, cap = 0;
+	fz_var(todo);
+	fz_var(n);
+	fz_var(cap);
+	fz_try(ctx)
+	{
+		out->marks = pdf_xref_len(ctx, doc);
+		out->mark = fz_calloc(ctx, out->marks + 1, 1);
+		top.obj = pdf_dict_getp(ctx, pdf_trailer(ctx, doc), "Root/Pages");
+		push_shown(ctx, &todo, &n, &cap, top);
+		while (n > 0)
+		{
+			shown_page p = todo[--n];
+			pdf_obj *o, *kids = pdf_dict_get(ctx, p.obj, PDF_NAME(Kids));
+			int num = pdf_to_num(ctx, p.obj);
+			if ((o = pdf_dict_get(ctx, p.obj, PDF_NAME(Resources))) != NULL)
+				p.res = o;
+			if ((o = pdf_dict_get(ctx, p.obj, PDF_NAME(MediaBox))) != NULL)
+				p.media = o;
+			if ((o = pdf_dict_get(ctx, p.obj, PDF_NAME(CropBox))) != NULL)
+				p.crop = o;
+			if ((o = pdf_dict_get(ctx, p.obj, PDF_NAME(Rotate))) != NULL)
+				p.rotate = o;
+			if (pdf_is_array(ctx, kids))
+			{
+				/* A branch reached twice (so also one inside itself) isn't a tree. */
+				if (num > 0 && num < out->marks && out->mark[num])
+					fz_throw(ctx, FZ_ERROR_FORMAT, "page tree that isn't a tree");
+				if (num > 0 && num < out->marks)
+					out->mark[num] = 1;
+				for (int i = pdf_array_len(ctx, kids) - 1; i >= 0; i--)
+				{
+					shown_page kid = p;
+					kid.obj = pdf_array_get(ctx, kids, i);
+					push_shown(ctx, &todo, &n, &cap, kid);
+				}
+				continue;
+			}
+			if (num > 0 && num < out->marks)
+				out->mark[num] = 2;
+			push_shown(ctx, &out->v, &out->n, &out->cap, p);
+		}
+	}
+	fz_always(ctx)
+		fz_free(ctx, todo);
+	fz_catch(ctx)
+		fz_rethrow(ctx);
+}
+
+typedef struct
+{
+	pdf_document *was, *now;
+	int64_t end; /* where `was` ends in the file */
+	shown_pages a, b;
+	/* Pairs of objects (one of each document) found standing in the same place: each compared once. */
+	fz_hash_table *seen;
+	int (*todo)[2];
+	int n, cap, met;
+	int added;   /* fonts were added that the page doesn't name */
+	int borrows; /* something drawn uses the page's resources without having its own */
+} sig_compare;
+
+static void meet(fz_context *ctx, sig_compare *c, int a, int b)
+{
+	int key[2];
+	key[0] = a;
+	key[1] = b;
+	if (fz_hash_find(ctx, c->seen, key))
+		return;
+	if (++c->met > 4 * (c->a.marks + c->b.marks) + 1000)
+		fz_throw(ctx, FZ_ERROR_LIMIT, "too much to compare");
+	if (c->n == c->cap)
+	{
+		int cap = c->cap ? c->cap * 2 : 256;
+		c->todo = fz_realloc(ctx, c->todo, cap * sizeof *c->todo);
+		c->cap = cap;
+	}
+	c->todo[c->n][0] = a;
+	c->todo[c->n++][1] = b;
+	fz_hash_insert(ctx, c->seen, key, c);
+}
+
+/* Object `num` of `doc`, borrowed; NULL when there's none (a reference to nothing). Throws when it can't be read. */
+static pdf_obj *object_of(fz_context *ctx, pdf_document *doc, int num)
+{
+	pdf_obj *o;
+	if (!pdf_object_exists(ctx, doc, num))
+		return NULL;
+	o = pdf_load_object(ctx, doc, num);
+	pdf_drop_obj(ctx, o); /* the document keeps it */
+	return pdf_is_null(ctx, o) ? NULL : o;
+}
+
+static pdf_obj *direct_of(fz_context *ctx, pdf_document *doc, pdf_obj *o)
+{
+	for (int i = 0; pdf_is_indirect(ctx, o); i++)
+	{
+		if (i == 10)
+			fz_throw(ctx, FZ_ERROR_FORMAT, "too many indirections");
+		o = object_of(ctx, doc, pdf_to_num(ctx, o));
+	}
+	return pdf_is_null(ctx, o) ? NULL : o;
+}
+
+/* `a` (as signed) and `b` (as it is now) say the same. References to objects are put down for later (see meet), so
+ * the answer holds once those have been compared too. */
+static int same_value(fz_context *ctx, sig_compare *c, pdf_obj *a, pdf_obj *b, int depth)
+{
+	if (pdf_is_indirect(ctx, a) && pdf_is_indirect(ctx, b))
+	{
+		meet(ctx, c, pdf_to_num(ctx, a), pdf_to_num(ctx, b));
+		return 1;
+	}
+	if (depth > 200)
+		fz_throw(ctx, FZ_ERROR_LIMIT, "nested too deep to compare");
+	if ((pdf_is_indirect(ctx, a) && pdf_is_stream(ctx, a)) || (pdf_is_indirect(ctx, b) && pdf_is_stream(ctx, b)))
+		return 0;
+	a = direct_of(ctx, c->was, a);
+	b = direct_of(ctx, c->now, b);
+	if (!a || !b)
+		return !a && !b;
+	if (pdf_is_int(ctx, a) && pdf_is_int(ctx, b))
+		return pdf_to_int64(ctx, a) == pdf_to_int64(ctx, b);
+	if (pdf_is_number(ctx, a) && pdf_is_number(ctx, b))
+		return pdf_to_real(ctx, a) == pdf_to_real(ctx, b);
+	if (pdf_is_array(ctx, a) && pdf_is_array(ctx, b))
+	{
+		int n = pdf_array_len(ctx, a);
+		if (n != pdf_array_len(ctx, b))
+			return 0;
+		for (int i = 0; i < n; i++)
+			if (!same_value(ctx, c, pdf_array_get(ctx, a, i), pdf_array_get(ctx, b, i), depth + 1))
+				return 0;
+		return 1;
+	}
+	if (pdf_is_dict(ctx, a) && pdf_is_dict(ctx, b))
+	{
+		int n = pdf_dict_len(ctx, a);
+		if (n != pdf_dict_len(ctx, b))
+			return 0;
+		for (int i = 0; i < n; i++)
+		{
+			pdf_obj *there = pdf_dict_get(ctx, b, pdf_dict_get_key(ctx, a, i));
+			if (!there || !same_value(ctx, c, pdf_dict_get_val(ctx, a, i), there, depth + 1))
+				return 0;
+		}
+		return 1;
+	}
+	return !pdf_objcmp(ctx, a, b);
+}
+
+/* A stream's bytes, as they're in the file, are the same in both. (Its dictionary is compared apart.) */
+static int same_stream(fz_context *ctx, sig_compare *c, int a, int b, pdf_obj *da, pdf_obj *db)
+{
+	pdf_xref_entry *ea = pdf_get_xref_entry(ctx, c->was, a), *eb = pdf_get_xref_entry(ctx, c->now, b);
+	int64_t len = pdf_to_int64(ctx, pdf_dict_get(ctx, da, PDF_NAME(Length)));
+	fz_buffer *x = NULL, *y = NULL;
+	int same = 0;
+	/* The very same place in the file, whole inside the signed part: nothing to read. */
+	if (a == b && ea && eb && ea->type == 'n' && eb->type == 'n' && ea->stm_ofs > 0 && ea->stm_ofs == eb->stm_ofs && len > 0 &&
+		len == pdf_to_int64(ctx, pdf_dict_get(ctx, db, PDF_NAME(Length))) && len < c->end && ea->stm_ofs + len + 12 <= c->end)
+	{
+		unsigned char tail[13] = { 0 };
+		const unsigned char *t = tail;
+		fz_seek(ctx, c->now->file, ea->stm_ofs + len, SEEK_SET);
+		fz_read(ctx, c->now->file, tail, 12);
+		while (*t == '\r' || *t == '\n' || *t == ' ')
+			t++;
+		if (!strncmp((const char *)t, "endstream", 9))
+			return 1;
+	}
+	fz_var(x);
+	fz_var(y);
+	fz_try(ctx)
+	{
+		x = pdf_load_raw_stream_number(ctx, c->was, a);
+		y = pdf_load_raw_stream_number(ctx, c->now, b);
+		same = x->len == y->len && !memcmp(x->data, y->data, x->len);
+	}
+	fz_always(ctx)
+	{
+		fz_drop_buffer(ctx, x);
+		fz_drop_buffer(ctx, y);
+	}
+	fz_catch(ctx)
+		fz_rethrow(ctx);
+	return same;
+}
+
+/* Object `a` of the signed file and `b` of the file now, which stand in the same place, say the same. */
+static int same_object(fz_context *ctx, sig_compare *c, int a, int b)
+{
+	pdf_obj *x, *y;
+	int n, stream;
+	/* Something that refers back to a page: the pages are compared as such. */
+	if (a > 0 && a < c->a.marks && c->a.mark[a] == 2 && b > 0 && b < c->b.marks && c->b.mark[b] == 2)
+		return 1;
+	x = object_of(ctx, c->was, a);
+	y = object_of(ctx, c->now, b);
+	if (!x || !y)
+		return !x && !y;
+	stream = pdf_obj_num_is_stream(ctx, c->was, a);
+	if (stream != pdf_obj_num_is_stream(ctx, c->now, b))
+		return 0;
+	if (pdf_is_dict(ctx, x) && !pdf_dict_get(ctx, x, PDF_NAME(Resources)) &&
+		(pdf_name_eq(ctx, pdf_dict_get(ctx, x, PDF_NAME(Subtype)), PDF_NAME(Form)) || pdf_name_eq(ctx, pdf_dict_get(ctx, x, PDF_NAME(Subtype)), PDF_NAME(Type3))))
+		c->borrows = 1;
+	if (!stream)
+		return same_value(ctx, c, x, y, 0);
+	/* A stream's dictionary, but for its length: that's the bytes'. */
+	n = pdf_dict_len(ctx, x);
+	if (!pdf_is_dict(ctx, y) || n - !!pdf_dict_get(ctx, x, PDF_NAME(Length)) != pdf_dict_len(ctx, y) - !!pdf_dict_get(ctx, y, PDF_NAME(Length)))
+		return 0;
+	for (int i = 0; i < n; i++)
+	{
+		pdf_obj *key = pdf_dict_get_key(ctx, x, i), *there;
+		if (pdf_name_eq(ctx, key, PDF_NAME(Length)))
+			continue;
+		there = pdf_dict_get(ctx, y, key);
+		if (!there || !same_value(ctx, c, pdf_dict_get_val(ctx, x, i), there, 1))
+			return 0;
+	}
+	return same_stream(ctx, c, a, b, x, y);
+}
+
+/* A page's content streams: one, or those of an array. */
+static int content_count(fz_context *ctx, pdf_obj *contents)
+{
+	return pdf_is_array(ctx, contents) ? pdf_array_len(ctx, contents) : contents ? 1 : 0;
+}
+static pdf_obj *content_at(fz_context *ctx, pdf_obj *contents, int i)
+{
+	return pdf_is_array(ctx, contents) ? pdf_array_get(ctx, contents, i) : contents;
+}
+
+/* The page's content has the name anywhere, read as loosely as can be (inside strings and pictures too). */
+static int content_names(fz_context *ctx, pdf_obj *contents, const char *name)
+{
+	int found = 0;
+	size_t want = strlen(name);
+	for (int k = 0; k < content_count(ctx, contents) && !found; k++)
+	{
+		fz_buffer *buf;
+		pdf_obj *o = content_at(ctx, contents, k);
+		if (!pdf_is_stream(ctx, o))
+			continue;
+		buf = pdf_load_stream(ctx, o);
+		for (size_t i = 0; i < buf->len && !found; i++)
+		{
+			size_t at = i + 1, got = 0;
+			if (buf->data[i] != '/')
+				continue;
+			while (got < want && at < buf->len)
+			{
+				int ch = buf->data[at++];
+				if (ch == '#' && at + 1 < buf->len && hex_val(buf->data[at]) >= 0 && hex_val(buf->data[at + 1]) >= 0)
+				{
+					ch = hex_val(buf->data[at]) * 16 + hex_val(buf->data[at + 1]);
+					at += 2;
+				}
+				if (ch != (unsigned char)name[got])
+					break;
+				got++;
+			}
+			found = got == want;
+		}
+		fz_drop_buffer(ctx, buf);
+	}
+	return found;
+}
+
+/* The fonts of a page's resources. Filling in a form can add some, where the form's defaults (/DR) and the page have
+ * one list: as long as the page's content doesn't name them, it's drawn the same. */
+static int same_fonts(fz_context *ctx, sig_compare *c, pdf_obj *contents, pdf_obj *a, pdf_obj *b)
+{
+	a = direct_of(ctx, c->was, a);
+	b = direct_of(ctx, c->now, b);
+	if ((a && !pdf_is_dict(ctx, a)) || (b && !pdf_is_dict(ctx, b)))
+		return same_value(ctx, c, a, b, 0);
+	for (int i = 0; i < pdf_dict_len(ctx, a); i++)
+	{
+		pdf_obj *there = pdf_dict_get(ctx, b, pdf_dict_get_key(ctx, a, i));
+		if (!there || !same_value(ctx, c, pdf_dict_get_val(ctx, a, i), there, 0))
+			return 0;
+	}
+	for (int i = 0; i < pdf_dict_len(ctx, b); i++)
+		if (!pdf_dict_get(ctx, a, pdf_dict_get_key(ctx, b, i)))
+		{
+			c->added = 1;
+			if (content_names(ctx, contents, pdf_to_name(ctx, pdf_dict_get_key(ctx, b, i))))
+				return 0;
+		}
+	return 1;
+}
+
+/* Entries of a page's resources that nothing is drawn with. */
+static int res_not_drawn(fz_context *ctx, pdf_obj *key)
+{
+	return pdf_name_eq(ctx, key, PDF_NAME(ProcSet)) || pdf_name_eq(ctx, key, PDF_NAME(Encoding));
+}
+
+static int same_resources(fz_context *ctx, sig_compare *c, pdf_obj *contents, pdf_obj *a, pdf_obj *b)
+{
+	a = direct_of(ctx, c->was, a);
+	b = direct_of(ctx, c->now, b);
+	if ((a && !pdf_is_dict(ctx, a)) || (b && !pdf_is_dict(ctx, b)))
+		return same_value(ctx, c, a, b, 0);
+	if (!same_fonts(ctx, c, contents, pdf_dict_get(ctx, a, PDF_NAME(Font)), pdf_dict_get(ctx, b, PDF_NAME(Font))))
+		return 0;
+	for (int i = 0; i < pdf_dict_len(ctx, a); i++)
+	{
+		pdf_obj *key = pdf_dict_get_key(ctx, a, i), *there = pdf_dict_get(ctx, b, key);
+		if (pdf_name_eq(ctx, key, PDF_NAME(Font)) || res_not_drawn(ctx, key))
+			continue;
+		if (!there || !same_value(ctx, c, pdf_dict_get_val(ctx, a, i), there, 0))
+			return 0;
+	}
+	for (int i = 0; i < pdf_dict_len(ctx, b); i++)
+	{
+		pdf_obj *key = pdf_dict_get_key(ctx, b, i);
+		if (!pdf_name_eq(ctx, key, PDF_NAME(Font)) && !res_not_drawn(ctx, key) && !pdf_dict_get(ctx, a, key))
+			return 0;
+	}
+	return 1;
+}
+
+/* Entries of a page that aren't what it shows: its place in the document, notes about it, and its comments and form
+ * fields. (Any other that's changed counts, known or not.) */
+static int page_not_drawn(fz_context *ctx, pdf_obj *key)
+{
+	return pdf_name_eq(ctx, key, PDF_NAME(Annots)) || pdf_name_eq(ctx, key, PDF_NAME(Parent)) || pdf_name_eq(ctx, key, PDF_NAME(Type)) ||
+		!strcmp(pdf_to_name(ctx, key), "LastModified") || pdf_name_eq(ctx, key, PDF_NAME(PieceInfo)) || pdf_name_eq(ctx, key, PDF_NAME(Metadata)) ||
+		pdf_name_eq(ctx, key, PDF_NAME(StructParents)) || !strcmp(pdf_to_name(ctx, key), "Tabs") || pdf_name_eq(ctx, key, PDF_NAME(Thumb));
+}
+
+/* Entries of a page that are compared with what it inherits, in same_page. */
+static int page_apart(fz_context *ctx, pdf_obj *key)
+{
+	return pdf_name_eq(ctx, key, PDF_NAME(Contents)) || pdf_name_eq(ctx, key, PDF_NAME(Resources)) || pdf_name_eq(ctx, key, PDF_NAME(MediaBox)) ||
+		pdf_name_eq(ctx, key, PDF_NAME(CropBox)) || pdf_name_eq(ctx, key, PDF_NAME(Rotate));
+}
+
+static int same_page(fz_context *ctx, sig_compare *c, shown_page *p, shown_page *q)
+{
+	pdf_obj *a = direct_of(ctx, c->was, p->obj), *b = direct_of(ctx, c->now, q->obj);
+	pdf_obj *ca, *cb;
+	int n;
+	if (!pdf_is_dict(ctx, a) || !pdf_is_dict(ctx, b))
+		return !a && !b;
+	if ((pdf_to_int(ctx, direct_of(ctx, c->was, p->rotate)) - pdf_to_int(ctx, direct_of(ctx, c->now, q->rotate))) % 360)
+		return 0;
+	if (!same_value(ctx, c, p->media, q->media, 0))
+		return 0;
+	/* No crop box is one the size of the page. */
+	if (!same_value(ctx, c, p->crop ? p->crop : p->media, q->crop ? q->crop : q->media, 0))
+		return 0;
+	ca = pdf_dict_get(ctx, a, PDF_NAME(Contents));
+	cb = pdf_dict_get(ctx, b, PDF_NAME(Contents));
+	n = content_count(ctx, ca);
+	if (n != content_count(ctx, cb))
+		return 0;
+	for (int i = 0; i < n; i++)
+		if (!same_value(ctx, c, content_at(ctx, ca, i), content_at(ctx, cb, i), 0))
+			return 0;
+	if (!same_resources(ctx, c, ca, p->res, q->res))
+		return 0;
+	for (int i = 0; i < pdf_dict_len(ctx, a); i++)
+	{
+		pdf_obj *key = pdf_dict_get_key(ctx, a, i);
+		if (!page_not_drawn(ctx, key) && !page_apart(ctx, key) && !same_value(ctx, c, pdf_dict_get_val(ctx, a, i), pdf_dict_get(ctx, b, key), 0))
+			return 0;
+	}
+	for (int i = 0; i < pdf_dict_len(ctx, b); i++)
+	{
+		pdf_obj *key = pdf_dict_get_key(ctx, b, i);
+		if (!page_not_drawn(ctx, key) && !page_apart(ctx, key) && !pdf_dict_get(ctx, a, key))
+			return 0;
+	}
+	return 1;
+}
+
+static int same_pages(fz_context *ctx, sig_compare *c)
+{
+	/* The layers shown and hidden. */
+	if (!same_value(ctx, c, pdf_dict_getp(ctx, pdf_trailer(ctx, c->was), "Root/OCProperties"), pdf_dict_getp(ctx, pdf_trailer(ctx, c->now), "Root/OCProperties"), 0))
+		return 0;
+	shown_walk(ctx, c->was, &c->a);
+	shown_walk(ctx, c->now, &c->b);
+	/* (/Count too: it's how many MuPDF, and so Paginaut, shows.) */
+	if (c->a.n != c->b.n || pdf_count_pages(ctx, c->was) != pdf_count_pages(ctx, c->now))
+		return 0;
+	for (int i = 0; i < c->a.n; i++)
+		if (!same_page(ctx, c, &c->a.v[i], &c->b.v[i]))
+			return 0;
+	while (c->n > 0)
+	{
+		int *pair = c->todo[--c->n];
+		if (!same_object(ctx, c, pair[0], pair[1]))
+			return 0;
+	}
+	return !(c->added && c->borrows);
+}
+
+/* What the pages show now against what they showed when the file ended at `end`. `*now` is the whole file opened on its
+ * own, once for all its signatures (the caller drops it): the open document can hold changes not saved yet. */
+static int pages_since(fz_context *ctx, pdf_document *doc, pdf_document **now, int64_t end)
+{
+	sig_compare c = { 0 };
+	int res = SIG_UNKNOWN;
+	fz_var(c);
+	fz_var(res);
+	fz_try(ctx)
+	{
+		int64_t size;
+		if (!doc->file)
+			fz_throw(ctx, FZ_ERROR_ARGUMENT, "no file");
+		fz_seek(ctx, doc->file, 0, SEEK_END);
+		size = fz_tell(ctx, doc->file);
+		if (end <= 0 || end > size)
+			fz_throw(ctx, FZ_ERROR_FORMAT, "the signature's range isn't in the file");
+		if (end == size)
+			res = SIG_SAME;
+		else
+		{
+			if (!*now)
+				*now = open_part(ctx, doc, size);
+			c.now = *now;
+			c.end = end;
+			c.was = open_part(ctx, doc, end);
+			c.seen = fz_new_hash_table(ctx, 4096, 2 * sizeof(int), -1, NULL);
+			res = same_pages(ctx, &c) ? SIG_SAME : SIG_CHANGED;
+		}
+	}
+	fz_always(ctx)
+	{
+		drop_shown(ctx, &c.a);
+		drop_shown(ctx, &c.b);
+		fz_drop_hash_table(ctx, c.seen);
+		fz_free(ctx, c.todo);
+		drop_doc_part(ctx, doc, c.was);
+	}
+	fz_catch(ctx)
+	{
+		fz_report_error(ctx);
+		res = SIG_UNKNOWN;
+	}
+	return res;
+}
+
 /* JSON [{"i","name","page","signed","changed":bool (bytes added after it),
  * "invalidAt": saves ago a change was saved that goes beyond filling in forms and signing, as MuPDF judges it
- * (0: none, -2: couldn't be judged), "mdp" and "lock": what the signature allows after it (see sig_limits),
+ * (0: none, -2: couldn't be judged), "pages": whether what the pages show was changed since ("same", "changed", or "unknown" when that can't be told; see pages_since), "mdp" and "lock": what the signature allows after it (see sig_limits),
  * "end" (where the signed revision ends in the file),"reason","location","m" (PDF date),"signer",
  * "sub" (SubFilter)}]. Whether a signature covers its revision whole is checked by fo_sig_data. */
 char *fo_sigs_json(fo_ctx *c, fo_doc *d)
 {
 	pdf_document *pdf = pdf_specifics(CTX, (fz_document *)d);
 	pdf_obj *sigs[MAX_SIGS];
+	pdf_document *now = NULL;
 	fz_buffer *buf = NULL;
 	char *s = NULL;
 	if (!pdf)
 		return NULL;
 	fz_var(buf);
+	fz_var(now);
 	fz_try(CTX)
 	{
 		int i, n = find_sigs(CTX, pdf, sigs);
@@ -8309,7 +8917,7 @@ char *fo_sigs_json(fo_ctx *c, fo_doc *d)
 			pdf_obj *f = sigs[i];
 			pdf_obj *v = pdf_dict_get_inheritable(CTX, f, PDF_NAME(V));
 			int signed_ = pdf_signature_is_signed(CTX, pdf, f);
-			int changed = 0, invalid = 0, mdp = 0, lock = 0;
+			int changed = 0, invalid = 0, mdp = 0, lock = 0, pages = SIG_SAME;
 			char *name = pdf_load_field_name(CTX, f);
 			if (signed_)
 			{
@@ -8320,6 +8928,10 @@ char *fo_sigs_json(fo_ctx *c, fo_doc *d)
 				}
 				fz_catch(CTX)
 					invalid = -2; /* damaged */
+				pages = pages_since(CTX, pdf, &now, sig_end(CTX, f));
+				/* (MuPDF's own answer can be missing: an error above.) */
+				if (pages != SIG_SAME)
+					changed = 1;
 				sig_limits(CTX, f, v, &mdp, &lock);
 			}
 			if (i)
@@ -8331,8 +8943,8 @@ char *fo_sigs_json(fo_ctx *c, fo_doc *d)
 				/* fz_append_printf has no 64-bit integers. */
 				char end[32];
 				snprintf(end, sizeof end, "%lld", (long long)sig_end(CTX, f));
-				fz_append_printf(CTX, buf, ",\"page\":%d,\"signed\":%s,\"changed\":%s,\"invalidAt\":%d,\"mdp\":%d,\"lock\":%s,\"end\":%s,\"reason\":",
-					sig_page(CTX, pdf, f), signed_ ? "true" : "false", changed ? "true" : "false", invalid, mdp, lock ? "true" : "false", end);
+				fz_append_printf(CTX, buf, ",\"page\":%d,\"signed\":%s,\"changed\":%s,\"pages\":%s,\"invalidAt\":%d,\"mdp\":%d,\"lock\":%s,\"end\":%s,\"reason\":",
+					sig_page(CTX, pdf, f), signed_ ? "true" : "false", changed ? "true" : "false", pages == SIG_SAME ? "\"same\"" : pages == SIG_CHANGED ? "\"changed\"" : "\"unknown\"", invalid, mdp, lock ? "true" : "false", end);
 			}
 			json_str(CTX, buf, pdf_dict_get_text_string(CTX, v, PDF_NAME(Reason)));
 			fz_append_string(CTX, buf, ",\"location\":");
@@ -8349,13 +8961,36 @@ char *fo_sigs_json(fo_ctx *c, fo_doc *d)
 		s = buffer_to_string(CTX, buf);
 	}
 	fz_always(CTX)
+	{
 		fz_drop_buffer(CTX, buf);
+		drop_doc_part(CTX, pdf, now);
+	}
 	fz_catch(CTX)
 	{
 		FAIL();
 		return NULL;
 	}
 	return s;
+}
+
+/* 1 when the document has a signed signature field (0 also when that can't be told). */
+int fo_has_signature(fo_ctx *c, fo_doc *d)
+{
+	pdf_document *pdf = pdf_specifics(CTX, (fz_document *)d);
+	pdf_obj *sigs[MAX_SIGS];
+	int found = 0;
+	if (!pdf)
+		return 0;
+	fz_var(found);
+	fz_try(CTX)
+	{
+		int n = find_sigs(CTX, pdf, sigs);
+		for (int i = 0; i < n && !found; i++)
+			found = pdf_signature_is_signed(CTX, pdf, sigs[i]);
+	}
+	fz_catch(CTX)
+		fz_report_error(CTX);
+	return found;
 }
 
 /* The bytes signature `i` covers and its CMS blob, for checking by the app.
@@ -8967,6 +9602,68 @@ static int is_ocr_stream(fz_context *ctx, pdf_obj *o)
 	return pdf_to_bool(ctx, pdf_dict_gets(ctx, o, "PaginautOCR"));
 }
 
+/* Taking out a layer that a rewrite wrote into the page's content: only invisible text in the layer's own font
+ * (PgnOCR), since a scan can come with hidden text of its own. The sanitize filter's text callback isn't told the
+ * font, so its Tf, q and Q are followed on the way in. */
+#ifdef _MSC_VER
+#define PO_THREAD __declspec(thread)
+#else
+#define PO_THREAD __thread
+#endif
+typedef struct
+{
+	pdf_sanitize_filter_options opts;
+	int count;
+	int ours; /* the font in use is the layer's */
+	int depth;
+	unsigned char saved[256];
+	void (*op_Tf)(fz_context *ctx, pdf_processor *proc, const char *name, pdf_font_desc *font, float size);
+	void (*op_q)(fz_context *ctx, pdf_processor *proc);
+	void (*op_Q)(fz_context *ctx, pdf_processor *proc);
+} ocr_drop;
+/* The one at work on this thread (the filter's functions get no pointer of ours). */
+static PO_THREAD ocr_drop *g_ocr_drop;
+
+static void ocr_drop_Tf(fz_context *ctx, pdf_processor *proc, const char *name, pdf_font_desc *font, float size)
+{
+	g_ocr_drop->ours = name && !strcmp(name, "PgnOCR");
+	g_ocr_drop->op_Tf(ctx, proc, name, font, size);
+}
+
+static void ocr_drop_q(fz_context *ctx, pdf_processor *proc)
+{
+	ocr_drop *o = g_ocr_drop;
+	if (o->depth < (int)sizeof o->saved)
+		o->saved[o->depth] = (unsigned char)o->ours;
+	o->depth++;
+	o->op_q(ctx, proc);
+}
+
+static void ocr_drop_Q(fz_context *ctx, pdf_processor *proc)
+{
+	ocr_drop *o = g_ocr_drop;
+	if (o->depth > 0 && --o->depth < (int)sizeof o->saved)
+		o->ours = o->saved[o->depth];
+	o->op_Q(ctx, proc);
+}
+
+static int drop_ocr_text(fz_context *ctx, void *opaque, int *ucsbuf, int ucslen, fz_matrix trm, fz_matrix ctm, fz_rect bbox, int tr, float ca, float CA)
+{
+	ocr_drop *o = opaque;
+	return o->ours && drop_invisible_text(ctx, &o->count, ucsbuf, ucslen, trm, ctm, bbox, tr, ca, CA);
+}
+
+static pdf_processor *ocr_drop_filter(fz_context *ctx, pdf_document *doc, pdf_processor *chain, int struct_parents, fz_matrix transform, pdf_filter_options *options, void *opaque)
+{
+	ocr_drop *o = opaque;
+	pdf_processor *p = pdf_new_sanitize_filter(ctx, doc, chain, struct_parents, transform, options, &o->opts);
+	o->ours = o->depth = 0;
+	o->op_Tf = p->op_Tf, p->op_Tf = ocr_drop_Tf;
+	o->op_q = p->op_q, p->op_q = ocr_drop_q;
+	o->op_Q = p->op_Q, p->op_Q = ocr_drop_Q;
+	return p;
+}
+
 /* The page carries recognised text: in streams of its own, or written into the page's content by a later
  * rewrite (see stamps_aside). */
 static int page_has_ocr(fz_context *ctx, pdf_obj *pobj)
@@ -9025,27 +9722,30 @@ int fo_ocr_apply(fo_ctx *c, fo_page *p, const char *content, size_t len, int *fo
 				if (is_ocr_stream(CTX, pdf_array_get(CTX, contents, i)))
 					pdf_array_delete(CTX, contents, i);
 			/* A layer that a redaction or an edit wrote into the page's own content has no stream to drop: its
-			 * text is what's invisible on the page, and is taken out as Sanitize takes hidden text out. */
+			 * text is taken out of the content (see ocr_drop). */
 			if (pdf_to_bool(CTX, pdf_dict_gets(CTX, pobj, "PaginautOCRMerged")))
 			{
-				int count = 0;
-				pdf_sanitize_filter_options sopts = { 0 };
-				pdf_filter_factory filters[2] = { { pdf_new_sanitize_filter, &sopts }, { NULL, NULL } };
+				ocr_drop drop = { 0 };
+				pdf_filter_factory filters[2] = { { ocr_drop_filter, &drop }, { NULL, NULL } };
 				pdf_filter_options fopts = { 0 };
 				pdf_obj *saved;
-				sopts.opaque = &count;
-				sopts.text_filter = drop_invisible_text;
+				drop.opts.opaque = &drop;
+				drop.opts.text_filter = drop_ocr_text;
 				fopts.recurse = 0;
 				fopts.instance_forms = 1;
 				fopts.filters = filters;
 				saved = stamps_aside(CTX, page);
+				g_ocr_drop = &drop;
 				fz_try(CTX)
 				{
 					pdf_filter_page_contents(CTX, doc, page, &fopts);
 					stamps_back(CTX, page, saved);
 				}
 				fz_always(CTX)
+				{
+					g_ocr_drop = NULL;
 					pdf_drop_obj(CTX, saved);
+				}
 				fz_catch(CTX)
 					fz_rethrow(CTX);
 				pdf_dict_dels(CTX, pobj, "PaginautOCRMerged");

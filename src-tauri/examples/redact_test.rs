@@ -145,6 +145,28 @@ trailer <</Root 1 0 R/Size 9/Info<</Title(Secret title)/Author(Someone)>>>>
     check("undo", all(&d).contains("Hidden words"), String::new());
     engine.close(info.doc_id);
 
+    // Recognized text written into the page by a redaction: removing it leaves the hidden text the file came with.
+    let layered = format!("{tmp}/files-ocr.pdf");
+    {
+        use paginaut_lib::engine::mupdf::Document;
+        let doc = Document::open(&p).unwrap();
+        let page = doc.load_page(0).unwrap();
+        page.ocr_apply("BT\n3 Tr\n/PgnOCR 12 Tf\n1 0 0 -1 20 250 Tm\n<005200650061006400200062007900200075 0073>Tj\nET\n", &mut 0).unwrap();
+        drop(page);
+        doc.save_pdf(&layered, false).unwrap();
+    }
+    let info = engine.open(&layered).unwrap();
+    let d = engine.doc(info.doc_id).unwrap();
+    d.forms_init().unwrap();
+    check("sample has both hidden texts", all(&d).contains("Hidden words") && all(&d).contains("Read by us"), all(&d));
+    d.redact_mark(&[RedactMark { page: 0, quads: vec![], rect: Some([200.0, 200.0, 290.0, 290.0]) }], "Tester").unwrap();
+    d.redact_apply(false, [0.0, 0.0, 0.0], "").unwrap();
+    check("layer still counted after a redaction", d.ocr_layer_pages().unwrap() == 1 && all(&d).contains("Read by us"), all(&d));
+    let n = d.remove_ocr().unwrap();
+    let t = all(&d);
+    check("only recognized text removed", n == 1 && d.ocr_layer_pages().unwrap() == 0 && !t.contains("Read by") && t.contains("Hidden words") && t.contains("Seen text"), t);
+    engine.close(info.doc_id);
+
     println!("{}", if failures == 0 { "ALL PASSED".to_string() } else { format!("{failures} FAILED") });
     std::process::exit(failures);
 }

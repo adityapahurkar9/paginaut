@@ -165,6 +165,24 @@ impl Package {
 /// The installer of the newer version found by the last check.
 static FOUND: Mutex<Option<(String, Platform)>> = Mutex::new(None);
 
+/// The version the last check found (None: nothing newer).
+pub fn found_version() -> Option<String> {
+    FOUND.lock().as_ref().map(|(v, _)| v.clone())
+}
+
+/// What starting the update came to.
+pub enum Ran {
+    /// The installer runs and replaces this copy: quit now (it starts the new one).
+    Quit,
+    /// The new version is in place; this one goes on running until it's restarted (`restart_after_exit`), which
+    /// starts this program.
+    #[cfg_attr(windows, allow(dead_code))]
+    Installed(PathBuf),
+    /// Handed to the system's software installer; Paginaut stays open.
+    #[cfg_attr(windows, allow(dead_code))]
+    HandedOver,
+}
+
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
 
 /// `a` is a later version than `b` (numbers compared part by part; anything after a "-" is ignored).
@@ -243,11 +261,10 @@ pub fn download(dir: &Path, cancel: &AtomicBool, progress: &mut dyn FnMut(u64, u
 }
 
 /// Starts the update: Windows' installer (passive, restarting Paginaut when done), the new AppImage in place of
-/// this one, or the .deb installed by apt. True when the caller should quit now; false when the .deb was handed
-/// to the software installer instead and Paginaut stays open meanwhile. Waits (for apt): call it off the window's
-/// thread.
+/// this one, or the .deb installed by apt (or handed to the software installer). See `Ran` for what the caller does
+/// next. Waits (for apt): call it off the window's thread.
 #[cfg(not(windows))]
-pub fn run_installer(installer: &Path) -> Result<bool, String> {
+pub fn run_installer(installer: &Path) -> Result<Ran, String> {
     use std::os::unix::fs::PermissionsExt;
     match package() {
         Package::AppImage => {
@@ -260,8 +277,7 @@ pub fn run_installer(installer: &Path) -> Result<bool, String> {
                 format!("Couldn't replace {}: {e}", current.display())
             })?;
             let _ = std::fs::remove_file(installer);
-            restart_after_exit(&current)?;
-            Ok(true)
+            Ok(Ran::Installed(current))
         }
         _ => {
             // apt installs it, after the system's own password prompt (polkit, through pkexec): Ubuntu 22.04's
@@ -279,8 +295,7 @@ pub fn run_installer(installer: &Path) -> Result<bool, String> {
                 return match status.code() {
                     Some(0) => {
                         let _ = std::fs::remove_file(installer);
-                        restart_after_exit(&me)?;
-                        Ok(true)
+                        Ok(Ran::Installed(me))
                     }
                     // 126: the password prompt was dismissed; 127: not authorised.
                     Some(126 | 127) => Err("stopped".into()),
@@ -289,7 +304,7 @@ pub fn run_installer(installer: &Path) -> Result<bool, String> {
             }
             // No polkit: whichever app opens .deb files (GNOME Software, KDE Discover, gdebi…).
             std::process::Command::new("xdg-open").arg(installer).spawn().map_err(|e| format!("Couldn't open the software installer: {e}"))?;
-            Ok(false)
+            Ok(Ran::HandedOver)
         }
     }
 }
@@ -297,7 +312,7 @@ pub fn run_installer(installer: &Path) -> Result<bool, String> {
 /// Starts `program` once this process has gone: started any sooner, it would find this copy still running
 /// and hand itself over to it (single instance) instead of opening.
 #[cfg(not(windows))]
-fn restart_after_exit(program: &Path) -> Result<(), String> {
+pub fn restart_after_exit(program: &Path) -> Result<(), String> {
     use std::os::unix::process::CommandExt;
     let script = format!("while kill -0 {} 2>/dev/null; do sleep 0.2; done; exec \"$0\"", std::process::id());
     let mut cmd = std::process::Command::new("/bin/sh");
@@ -326,7 +341,7 @@ fn libc_setsid() {
 
 /// Starts the installer (passive, as an update, restarting Paginaut when done). The caller then quits.
 #[cfg(windows)]
-pub fn run_installer(installer: &Path) -> Result<bool, String> {
+pub fn run_installer(installer: &Path) -> Result<Ran, String> {
     let mut cmd = std::process::Command::new(installer);
     cmd.args(["/P", "/UPDATE", "/R"]);
     #[cfg(windows)]
@@ -337,7 +352,13 @@ pub fn run_installer(installer: &Path) -> Result<bool, String> {
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x200;
         cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
     }
-    cmd.spawn().map(|_| true).map_err(|e| format!("Couldn't start the installer: {e}"))
+    cmd.spawn().map(|_| Ran::Quit).map_err(|e| format!("Couldn't start the installer: {e}"))
+}
+
+/// Windows' installer starts the new Paginaut itself.
+#[cfg(windows)]
+pub fn restart_after_exit(_program: &Path) -> Result<(), String> {
+    Ok(())
 }
 
 #[cfg(test)]

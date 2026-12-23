@@ -97,7 +97,11 @@ case "$step" in
     # (A development build's source map left in dist/ would be packed into the app.)
     rm -f dist/*.map
     chmod 755 src-tauri/linux/paginaut-cli
-    [ -f native/mupdf/build/linux-$(uname -m)/libmupdf.a ] || bash native/build-mupdf-linux.sh
+    # (Also when its source changed since: a patch added in build-mupdf.ps1 would be left out without a word.)
+    lib="native/mupdf/build/linux-$(uname -m)/libmupdf.a"
+    if [ ! -f "$lib" ] || [ -n "$(find native/mupdf/source native/mupdf/include -name '*.[ch]' -newer "$lib" -print -quit)" ]; then
+      bash native/build-mupdf-linux.sh
+    fi
     command -v cargo-tauri >/dev/null || cargo install tauri-cli --version "^2" --locked
     APPIMAGE_EXTRACT_AND_RUN=1 NO_STRIP=1 cargo tauri build --bundles deb,appimage --config '{"build":{"beforeBuildCommand":"","beforeBundleCommand":""}}'
     ls -la src-tauri/target/release/bundle/deb/*.deb src-tauri/target/release/bundle/appimage/*.AppImage

@@ -82,6 +82,56 @@ fn temp_pdf(engine: &Engine, r: &Request) -> Result<PathBuf, String> {
     Ok(tmp)
 }
 
+/// Puts `data` at `path`, over a file that's there, which a failure leaves as it was: it's written whole under a name of
+/// its own first and then takes the file's place. Where that can't be done (no new files allowed in the folder, a name
+/// too long to add to, a file another program holds), it's written into the file itself.
+fn replace_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    if path.symlink_metadata().is_err() {
+        // Nothing there: half a picture isn't left behind either.
+        return std::fs::write(path, data).inspect_err(|_| drop(std::fs::remove_file(path)));
+    }
+    // A link stays one: what it points at is replaced. (One that points at nothing is written through.)
+    let Ok(path) = &path.canonicalize() else { return std::fs::write(path, data) };
+    // A file that mayn't be written is refused, also where the folder would let it be replaced (Linux).
+    let old = std::fs::OpenOptions::new().write(true).open(path)?.metadata()?;
+    // A short name: the file's own can be as long as names get.
+    let dir = path.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+    let tmp = free_path(&dir, &format!("paginaut-{}", std::process::id()), "tmp");
+    let Ok(mut new) = std::fs::File::create(&tmp) else { return overwrite(path, data) };
+    let stands_in = new.metadata().is_ok_and(|m| can_stand_in(&m, &old)) && std::fs::set_permissions(&tmp, old.permissions()).is_ok();
+    // Failing here (a full disk), the file there hasn't been touched: it isn't tried on that one next.
+    let res = std::io::Write::write_all(&mut new, data).and_then(|_| new.sync_all());
+    drop(new);
+    let res = res.and_then(|_| if stands_in && std::fs::rename(&tmp, path).is_ok() { Ok(()) } else { overwrite(path, data) });
+    let _ = std::fs::remove_file(&tmp);
+    res
+}
+
+/// A new file can take the old one's place: it has the same owner, and the old one no second name (a hard link).
+#[cfg(unix)]
+fn can_stand_in(new: &std::fs::Metadata, old: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    new.uid() == old.uid() && new.gid() == old.gid() && old.nlink() == 1
+}
+#[cfg(not(unix))]
+fn can_stand_in(_: &std::fs::Metadata, _: &std::fs::Metadata) -> bool {
+    true
+}
+
+/// Writes `data` into the file at `path`, and puts back what was in it if that fails partway.
+fn overwrite(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    let old = std::fs::read(path)?;
+    let Err(e) = std::fs::write(path, data) else { return Ok(()) };
+    if std::fs::read(path).is_ok_and(|now| now == old) || std::fs::write(path, &old).is_ok() {
+        return Err(e);
+    }
+    // Not even that (the drive is gone): kept where it can be found.
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let kept = free_path(&std::env::temp_dir().to_string_lossy(), "Paginaut, the picture that was there", &name);
+    std::fs::write(&kept, &old)?;
+    Err(std::io::Error::new(e.kind(), format!("{e}. The picture that was there is kept as {}", kept.display())))
+}
+
 pub fn run(engine: &Engine, office: &Office, r: &Request, cancel: &AtomicBool, progress: &mut dyn FnMut(usize, usize)) -> Result<Done, String> {
     if r.order.is_empty() {
         return Err("No pages to convert.".into());
@@ -225,14 +275,20 @@ pub fn run(engine: &Engine, office: &Office, r: &Request, cancel: &AtomicBool, p
                     let image = d.page_image(page, rot(page), &r.format, dpi)?;
                     // One page: the name chosen. Several: numbered after it as the pages are shown ("report-1.png"),
                     // next to it.
-                    let file = if r.order.len() == 1 { out.clone() } else { free_path(&dir, &format!("{stem}-{}", number(k)), &r.format) };
+                    if r.order.len() == 1 {
+                        replace_file(&out, &image).map_err(|e| format!("Couldn't write {}: {e}", out.display()))?;
+                        files.push(out.clone());
+                        continue;
+                    }
+                    let file = free_path(&dir, &format!("{stem}-{}", number(k)), &r.format);
                     files.push(file.clone());
                     std::fs::write(&file, image).map_err(|e| format!("Couldn't write {}: {e}", file.display()))?;
                 }
                 Ok(())
             })();
             if let Err(e) = res {
-                // Stopped or failed partway: the pictures written so far go (each was a new name, or the one chosen).
+                // Stopped or failed partway: the pictures written so far go (each has a name nothing had before; a
+                // single page's, which can be a file that was there, is only listed once it's written).
                 for f in &files {
                     let _ = std::fs::remove_file(f);
                 }
@@ -241,5 +297,73 @@ pub fn run(engine: &Engine, office: &Office, r: &Request, cancel: &AtomicBool, p
             Ok(Done { files: files.iter().map(|f| f.to_string_lossy().into_owned()).collect(), by: "Paginaut".into(), note: String::new() })
         }
         f => Err(format!("unknown format {f}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// A picture that can't be written over the one there leaves that one alone (it used to be deleted).
+    #[test]
+    fn failed_replace_keeps_the_file() {
+        let dir = std::env::temp_dir().join(format!("paginaut-replace-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("page.png");
+        std::fs::write(&file, b"old").unwrap();
+        super::replace_file(&file, b"new").unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"new");
+        // A folder of that name can't be replaced on any system; what's in it stays.
+        let folder = dir.join("folder.png");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("kept"), b"kept").unwrap();
+        assert!(super::replace_file(&folder, b"new").is_err());
+        assert_eq!(std::fs::read(folder.join("kept")).unwrap(), b"kept");
+        #[cfg(windows)]
+        {
+            let set = |on: bool| {
+                let mut p = std::fs::metadata(&file).unwrap().permissions();
+                p.set_readonly(on);
+                std::fs::set_permissions(&file, p).unwrap();
+            };
+            set(true);
+            assert!(super::replace_file(&file, b"newer").is_err());
+            assert_eq!(std::fs::read(&file).unwrap(), b"new");
+            set(false);
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "no temporary file left");
+        // A name as long as they get: nothing can be added to it.
+        let long = dir.join(format!("{}.png", "n".repeat(if cfg!(windows) { 120 } else { 251 })));
+        std::fs::write(&long, b"old").unwrap();
+        super::replace_file(&long, b"new").unwrap();
+        assert_eq!(std::fs::read(&long).unwrap(), b"new");
+        super::overwrite(&long, b"newer").unwrap();
+        assert_eq!(std::fs::read(&long).unwrap(), b"newer");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{symlink, PermissionsExt};
+            let mode = |p: &std::path::Path, m: u32| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+            // The file's own permissions stay.
+            mode(&file, 0o600);
+            super::replace_file(&file, b"kept private").unwrap();
+            assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+            // A link stays a link, and what it points at gets the picture.
+            let link = dir.join("link.png");
+            symlink(&file, &link).unwrap();
+            super::replace_file(&link, b"through the link").unwrap();
+            assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+            assert_eq!(std::fs::read(&file).unwrap(), b"through the link");
+            // (root may write anything: these two say nothing then.)
+            mode(&file, 0o444);
+            if std::fs::OpenOptions::new().write(true).open(&file).is_err() {
+                assert!(super::replace_file(&file, b"no").is_err(), "a read-only file");
+                assert_eq!(std::fs::read(&file).unwrap(), b"through the link");
+                mode(&file, 0o644);
+                mode(&dir, 0o555);
+                let res = super::replace_file(&file, b"written into");
+                mode(&dir, 0o755);
+                res.unwrap();
+                assert_eq!(std::fs::read(&file).unwrap(), b"written into", "a folder that takes no new files");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

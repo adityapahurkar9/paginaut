@@ -755,6 +755,11 @@ extern "C" fn sign_trampoline(user: *mut std::ffi::c_void, data: *const u8, len:
 }
 
 impl Document {
+    /// Something in it is signed.
+    pub fn has_signature(&self) -> bool {
+        with_kind(self.1, |c| unsafe { fo_has_signature(c, self.0) }) != 0
+    }
+
     /// Signature fields as JSON (see fo_sigs_json).
     pub fn sigs_json(&self) -> Result<String> {
         with_kind(self.1, |c| take_string(c, unsafe { fo_sigs_json(c, self.0) }).ok_or_else(|| last_error(c)))

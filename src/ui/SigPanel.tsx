@@ -3,7 +3,7 @@
 import { useState } from "preact/hooks";
 import { ShieldAlert, ShieldCheck, ShieldX, X } from "lucide-preact";
 import * as A from "../actions";
-import { checkRevocation, describe, docSigs, openSignedVersion, verdictOf, type Revocation, type SigInfo, type Verdict } from "../dsc";
+import { checkRevocation, describe, docSigs, laterChange, openSignedVersion, verdictOf, type Revocation, type SigInfo, type Verdict } from "../dsc";
 import { openSignPane } from "../sign";
 import type { Tab } from "../store";
 
@@ -25,9 +25,14 @@ export function SigBar({ tab }: { tab: Tab }) {
   const Icon = ICON[v];
   const names = [...new Set(signed.map((s) => s.check?.signer || "unknown"))];
   const who = names.length === 1 ? names[0] : `${names.length} people`;
+  // Two warnings that can both hold: neither hides the other.
+  const later = signed.filter((s) => laterChange(s) === "unsure");
+  const doubt = signed.some((s) => s.check && s.check.trust !== "trusted" && !(s.check.trust === "expired" && s.check.timestamp && s.check.timestampTrusted));
+  const changed = later.some((s) => s.pages === "changed") ? "The document was changed after signing" : "The document may have been changed after signing";
   const text =
     v === "valid" ? `Signed by ${who}. ${signed.length > 1 ? "All signatures are" : "The signature is"} valid.`
-    : v === "warn" ? `Signed by ${who}. Unchanged since signing, but the signer's certificate couldn't be confirmed.`
+    : v === "warn" && later.length ? `Signed by ${who}. ${changed}${doubt ? ", and the signer's certificate couldn't be confirmed" : ""}: see Details.`
+    : v === "warn" ? `Signed by ${who}. ${signed.some((s) => s.changed) ? "The pages are unchanged" : "Unchanged"} since signing, but the signer's certificate couldn't be confirmed.`
     : `Signed by ${who}. At least one signature is invalid.`;
   return (
     <div class={`formbar sigbar ${v}`}>

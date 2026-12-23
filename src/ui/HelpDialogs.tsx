@@ -3,7 +3,7 @@ import { useEffect, useState } from "preact/hooks";
 import { getVersion } from "@tauri-apps/api/app";
 import { settingsOpen } from "../store";
 import { openReport } from "./ReportPane";
-import { checkForUpdates, installUpdate, setAutoUpdates, stopUpdate, updatesSetting, updateState } from "../update";
+import { checkForUpdates, installUpdate, restartUpdated, setAutoUpdates, stopUpdate, updatesSetting, updateState } from "../update";
 
 const SHORTCUTS: [string, [string, string][]][] = [
   ["Files", [
@@ -107,14 +107,25 @@ function Updates() {
             <span class="hint">Downloaded, its signature checked, then installed; Paginaut restarts.</span>
           </div>
         </div>
+      ) : s.phase === "installed" ? (
+        <div class="upd-new">
+          <b>The new version is installed</b>
+          <div class="theme-row">
+            <button class="btn pri sm" onClick={() => void restartUpdated()}>
+              Restart Paginaut
+            </button>
+            <span class="hint">Until then this window goes on with the version it started with.</span>
+          </div>
+        </div>
       ) : (
         <div class="theme-row">
-          <button class="btn sm" disabled={s.phase === "checking" || s.phase === "downloading"} onClick={() => void checkForUpdates()}>
+          <button class="btn sm" disabled={s.phase === "checking" || s.phase === "downloading" || s.phase === "installing"} onClick={() => void checkForUpdates()}>
             {s.phase === "checking" ? "Checking…" : "Check for updates"}
           </button>
           <span class="hint">
             {s.phase === "checked" && (s.result.nonePublished ? "No releases have been published yet." : `You have the newest version (${s.result.current}).`)}
             {s.phase === "error" && s.message}
+            {s.phase === "installing" && "Installing the new version…"}
           </span>
         </div>
       )}

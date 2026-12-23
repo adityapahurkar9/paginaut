@@ -1266,6 +1266,17 @@ mod imp {
         0
     }
 
+    /// What a certificate found expired says about its signature. Checked at the time of signing (`at_signing`), it
+    /// had expired by then: no valid signature, whatever a timestamp proves (as on Windows). With no such time
+    /// it's only known to have expired by now.
+    pub(super) fn expired(at_signing: bool) -> (String, String) {
+        if at_signing {
+            ("invalid".into(), "The certificate had expired when it signed.".into())
+        } else {
+            ("expired".into(), "The certificate has expired.".into())
+        }
+    }
+
     /// Checks a signature: that `data` is what was signed, who signed it, and whether the system trusts the
     /// certificate (at signing time if it has expired since).
     pub fn verify(data: &[u8], cms: &[u8], signed_at: Option<i64>) -> SigCheck {
@@ -1316,7 +1327,7 @@ mod imp {
             Err(e) => {
                 let why = e.to_string();
                 (out.trust, out.detail) = if why.contains("expired") {
-                    ("expired".into(), "The certificate has expired.".into())
+                    expired(at.is_some())
                 } else if why.contains("revoked") {
                     ("revoked".into(), "The certificate was revoked by its issuer.".into())
                 } else if why.contains("self-signed") || why.contains("self signed") {
@@ -1489,6 +1500,12 @@ mod linux_tests {
         assert!(ok.intact, "{ok:?}");
         assert_eq!(ok.signer, "Paginaut Test Signer");
         assert_eq!(ok.trust, "untrusted", "{ok:?}"); // self-signed
+        // Signed (by its own word) long after the certificate had expired: never "expired since", which a trusted
+        // timestamp would show as valid.
+        let late = super::verify(data, &cms, Some(4_000_000_000));
+        assert!(late.trust != "expired" && late.trust != "trusted", "{late:?}");
+        assert_eq!(super::imp::expired(true).0, "invalid");
+        assert_eq!(super::imp::expired(false).0, "expired");
         let bad = super::verify(b"changed bytes", &cms, None);
         assert!(!bad.intact);
         assert_eq!(bad.trust, "invalid");

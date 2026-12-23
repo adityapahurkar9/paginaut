@@ -631,8 +631,11 @@ export const api = {
     // Downloads and checks the installer; updateRun starts it.
     return invoke<void>("update_install", { onEvent: ch });
   },
-  // False: Paginaut stays open while the system's software installer finishes (Linux's .deb).
-  updateRun: () => invoke<boolean>("update_run"),
+  // "quit": Paginaut is closing and the installer starts the new one. "installed" (Linux): in place, used after a
+  // restart (updateRestart). "handed": the system's software installer took it over.
+  updateRun: () => invoke<"quit" | "installed" | "handed">("update_run"),
+  // False: another window has unsaved changes, and nothing happened.
+  updateRestart: () => invoke<boolean>("update_restart"),
   updateStop: () => invoke<void>("update_stop"),
   /** Windows' speech settings (more voices are added there). */
   speechSettingsOpen: () => invoke<void>("speech_settings_open"),

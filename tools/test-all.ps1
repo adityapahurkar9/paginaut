@@ -1,7 +1,7 @@
 # The test gate: everything that must pass before a dependency bump or a release is kept.
 #   powershell -File tools/test-all.ps1 [-Office] [-Quick]
 # Runs the TypeScript check, the Rust unit tests and the engine suites (rendering, saving, editing, redaction,
-# forms of protection, stamps, page sizes, bookmarks, inserting, extracting, Compare) on copies of testfiles/.
+# forms of protection, stamps, page sizes, bookmarks, inserting, extracting, Compare, changes after a signature) on copies of testfiles/.
 # -Office adds the Office conversion suites (slow; need Microsoft Office or the LibreOffice pack).
 # -Quick skips the engine suites. Exits 1 if anything failed; a summary is printed at the end.
 param([switch]$Office, [switch]$Quick)
@@ -32,7 +32,7 @@ if (-not $Quick) {
     $results["Engine suites"] = "SKIPPED (no testfiles/)"
   } else {
     New-Item -ItemType Directory -Force $temp | Out-Null
-    $suites = "save", "edit", "redact", "secure", "stamp", "pagesize", "meta", "insert", "extract", "compare"
+    $suites = "save", "edit", "redact", "secure", "stamp", "pagesize", "meta", "insert", "extract", "compare", "sigpages"
     if ($Office) { $suites += "office", "convert" }
     # Build them all once, then run each.
     cmd /c "`"$cargo`" build --release --examples 2>&1" | Select-String "^error|Finished"

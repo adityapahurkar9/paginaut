@@ -8,7 +8,7 @@ import { api, type Annot, type AnnotProps, type Quad } from "./api";
 import { DOC_STEP } from "./edits";
 import { formsChanged } from "./forms";
 import type { LayerPage, PageLayer } from "./render/Viewer";
-import { activeTab, settings, showToast, trackEdit, updateSettings, type Tab } from "./store";
+import { keepText, activeTab, settings, showToast, trackEdit, updateSettings, type Tab } from "./store";
 
 export type AnnotTool =
   | "highlight" | "underline" | "strike" | "area" | "pen" | "note" | "text" | "rect" | "ellipse" | "line" | "arrow"
@@ -331,28 +331,46 @@ class AnnotLayer implements PageLayer {
     ta.addEventListener("keydown", (e) => {
       // Ctrl+S goes on to the app: Save takes this box's text in first (settleEdits).
       if (!((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s")) e.stopPropagation();
-      if (e.key === "Escape") ta.blur();
+      if (e.key !== "Escape") return;
+      // After its text couldn't be taken in, Esc leaves it out.
+      if (failed) done = true, keepText(ta, null), ta.remove();
+      else ta.blur();
     });
-    let done = false;
-    const commit = async () => {
-      if (done) return;
+    let done = false, failed = false;
+    /** False when the text couldn't be taken in: the box stays, with it. */
+    const commit = async (): Promise<boolean> => {
+      if (done) return true;
       done = true;
       const text = ta.value.trim();
-      ta.remove();
+      const taken = await write(text);
+      const keep = !taken && ta.isConnected;
+      keepText(ta, keep ? this.tab : null);
+      if (!keep) {
+        ta.remove();
+        return taken;
+      }
+      done = false;
+      failed = true;
+      if (document.activeElement === document.body) ta.focus();
+      return false;
+    };
+    const write = async (text: string): Promise<boolean> => {
       if (a) {
-        if (!text) await editAnnot(this.tab, page.src, { num: a.n, delete: true });
-        else if (text !== a.text) await editAnnot(this.tab, page.src, { num: a.n, props: { contents: text } });
+        if (!text) return (await editAnnot(this.tab, page.src, { num: a.n, delete: true })) !== null;
+        if (text !== a.text) return (await editAnnot(this.tab, page.src, { num: a.n, props: { contents: text } })) !== null;
       } else if (text) {
         // Grow the box to fit the text.
         const lines = text.split("\n");
         const size = st.fontSize;
         const w = Math.max(40, Math.min(page.w - r[0] - 4, Math.max(...lines.map((l) => l.length)) * size * 0.55 + 8));
         const h = lines.length * size * 1.25 + 6;
-        await editAnnot(this.tab, page.src, {
+        const n = await editAnnot(this.tab, page.src, {
           kind: "FreeText",
           props: { rect: [r[0], r[1], r[0] + w, r[1] + h], contents: text, font: ["Helv", size, hexToRgb(st.color)] },
         });
+        return n !== null;
       }
+      return true;
     };
     ta.addEventListener("blur", () => void trackEdit(commit()));
     root.append(ta);

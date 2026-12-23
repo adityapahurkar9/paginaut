@@ -231,6 +231,7 @@ extern "C" {
         lock: c_int,
         pdfa: c_int,
     ) -> c_int;
+    pub fn fo_has_signature(c: *mut fo_ctx, d: *mut fo_doc) -> c_int;
     pub fn fo_sigs_json(c: *mut fo_ctx, d: *mut fo_doc) -> *mut c_char;
     pub fn fo_sig_data(c: *mut fo_ctx, d: *mut fo_doc, i: c_int, data: *mut *mut u8, len: *mut usize, cms: *mut *mut u8, cms_len: *mut usize) -> c_int;
 

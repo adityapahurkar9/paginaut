@@ -208,11 +208,20 @@ export async function checkIntent() {
   firstCheck = false;
   // A sent file can take seconds to arrive (its app's provider still starting): said, rather than the shelf
   // showing as if nothing was sent. (Not for an answer that comes at once: nothing sent.)
-  const slow = window.setTimeout(() => (busy.value = "Opening…"), 300);
+  // Its own notice only: coming back to a file already being opened, that one's stays.
+  let said = false;
+  const slow = window.setTimeout(() => {
+    if (busy.value) return;
+    said = true;
+    busy.value = "Opening…";
+  }, 300);
+  const answered = () => {
+    window.clearTimeout(slow);
+    if (said) busy.value = null;
+  };
   try {
     const p = await native.takeIntent();
-    window.clearTimeout(slow);
-    busy.value = null;
+    answered();
     // A fresh start (not brought back): what was open last time was closed by Android or by swiping Paginaut
     // away, not left open now, so a later restore mustn't bring it back.
     if (first && !p.restored) remember(OPEN_NOW, null);
@@ -226,8 +235,7 @@ export async function checkIntent() {
       if (r && !doc.value) await openRecent(r, true);
     }
   } catch (e) {
-    window.clearTimeout(slow);
-    busy.value = null;
+    answered();
     if (first) remember(OPEN_NOW, null);
     say(errorText(e));
   }

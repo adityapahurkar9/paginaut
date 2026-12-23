@@ -65,6 +65,9 @@ export interface SigInfo {
   signed: boolean;
   /** Something was saved after this signature (another signature, comments, form entries…). */
   changed: boolean;
+  /** Whether what the pages show was changed after it (pages added, removed, moved or turned, their content, the layers
+   *  shown). "unknown": it couldn't be told, which is said as a warning, never taken for "same". */
+  pages?: "same" | "changed" | "unknown";
   /** Saves ago a change beyond filling in forms and signing was saved (0: none, below 0: couldn't be judged). */
   invalidAt: number;
   /** What the signature allows after it: its certification level (1 nothing, 2 forms and signing, 3 comments too;
@@ -146,20 +149,26 @@ export function verdictOf(s: SigInfo): Verdict {
 
 /**
  * Whether what was saved after the signature is something the signature allows. A signature covers the file up to
- * itself, and later changes are added after it: fine for an ordinary signature (it says nothing against them), but
- * one that certifies the document or locks fields says what may still change. "broken": a change it doesn't
- * allow was saved after it. "unsure": changes were saved that can't be judged (it allows comments, and what
- * changed is more than filling in forms; or the file's history couldn't be read).
+ * itself, and later changes are added after it. One that certifies the document or locks fields says what may still
+ * change; an ordinary one says nothing against changes, so they don't break it, but a change to the pages themselves
+ * (not comments, form entries or more signatures) is said, as a warning. "broken": a change it doesn't allow was saved
+ * after it. "unsure": such a change after an ordinary signature, or one that can't be judged (it allows comments, and
+ * what changed is more than filling in forms; or what the pages showed when it was signed couldn't be read).
  */
 export function laterChange(s: SigInfo): "ok" | "broken" | "unsure" {
   if (!s.changed) return "ok";
   const mdp = s.mdp ?? 0;
   // Certified with no changes allowed: anything saved after it breaks it.
   if (mdp === 1) return "broken";
-  if (!mdp && !s.lock) return "ok";
+  // An ordinary signature forbids nothing, and what it signed is still there: not broken, but the pages shown now
+  // aren't the ones signed.
+  const pages = s.pages ?? "unknown";
+  if (!mdp && !s.lock) return pages === "same" ? "ok" : "unsure";
+  // No certification or lock allows the pages themselves to be changed, one that allows comments included.
+  if (pages === "changed") return "broken";
   const at = s.invalidAt ?? 0;
   if (at < 0) return "unsure";
-  if (at === 0) return "ok";
+  if (at === 0) return pages === "same" ? "ok" : "unsure";
   // More than filling in forms and signing was saved after it.
   return mdp === 3 ? "unsure" : "broken";
 }
@@ -175,22 +184,35 @@ export function describe(s: SigInfo): string {
         ? "Not valid any more: this signature certified the document with no changes allowed, and changes were saved after it."
         : s.mdp === 2
           ? "Not valid any more: this signature certified the document allowing only forms to be filled in and signed, and other changes were saved after it."
+          : s.mdp === 3
+          ? "Not valid any more: this signature certified the document allowing forms and comments, and the pages themselves were changed after it."
           : "Not valid any more: this signature locks parts of the document, and changes it doesn't allow were saved after it.") +
       " Open the signed version to see exactly what was signed."
     );
   }
   const parts: string[] = [];
+  // With changes saved after it, what holds is only that the version signed is still in the file, unaltered.
+  const same =
+    later === "unsure" ? "the version that was signed is unaltered"
+    : s.changed ? "what the pages show hasn't been altered since it was signed"
+    : "the document hasn't been altered since it was signed";
+  const Same = same[0].toUpperCase() + same.slice(1);
+  const valid = later === "unsure" ? "" : "Signature is valid: ";
   parts.push(
-    c.trust === "trusted" ? "Signature is valid: the document hasn't been altered since it was signed, and Windows trusts the certificate."
-    : c.trust === "expired" && c.timestamp && c.timestampTrusted ? "Signature is valid: the document hasn't been altered since it was signed. " + c.detail
-    : c.trust === "expired" ? "The document hasn't been altered since it was signed, but when it was signed can't be confirmed. " + c.detail
-    : "The document hasn't been altered since it was signed, but the signer's identity couldn't be confirmed. " + c.detail,
+    c.trust === "trusted" ? `${valid}${valid ? same : Same}, and ${onLinux ? "this system" : "Windows"} trusts the certificate.`
+    : c.trust === "expired" && c.timestamp && c.timestampTrusted ? `${valid}${valid ? same : Same}. ${c.detail}`
+    : c.trust === "expired" ? `${Same}, but when it was signed can't be confirmed. ${c.detail}`
+    : `${Same}, but the signer's identity couldn't be confirmed. ${c.detail}`,
   );
   if (c.timestamp && c.timestampTrusted) parts.push(`A trusted timestamp proves it was signed on ${new Date(c.timestamp * 1000).toLocaleString()}.`);
   else if (c.timestamp) parts.push("It has a timestamp, but Windows doesn't trust the service that issued it.");
   if (later === "unsure") {
     parts.push(
-      (s.invalidAt ?? 0) < 0
+      s.pages !== "changed" && s.pages !== "same"
+        ? "Changes were saved after this signature, and Paginaut couldn't tell whether the pages still show what was signed (the file is damaged or unusually made)."
+        : !s.mdp && !s.lock
+        ? "The pages were changed after this signature: what they show now isn't what was signed."
+        : (s.invalidAt ?? 0) < 0
         ? "Changes were saved after this signature, and Paginaut couldn't read the file's history to tell whether the signature allows them."
         : "This signature certified the document allowing forms and comments, and changes were saved after it that may be more than that.",
       "Open the signed version to see exactly what was signed.",

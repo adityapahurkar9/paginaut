@@ -1008,13 +1008,18 @@ fn assemble(mut pages: Vec<Page>, picture: &mut dyn FnMut(&str) -> Option<usize>
         }
     }
     let least = 3.max(pages.len() / 20);
-    for p in &mut pages {
+    // A capital numeral alone at the top is a chapter's, unless the pages around it are numbered on from it.
+    let capital = |i: usize, l: &Line| i < 2 && super::roman_heading(l.text.trim());
+    let tops: Vec<(usize, String)> =
+        pages.iter().enumerate().flat_map(|(at, p)| p.lines.iter().enumerate().filter(|(i, l)| capital(*i, l)).map(move |(_, l)| (at, l.text.trim().to_string()))).collect();
+    let numbered = super::numbered_in_capitals(&tops);
+    for (at, p) in pages.iter_mut().enumerate() {
         let n = p.lines.len();
         let lines = std::mem::take(&mut p.lines);
         p.lines = lines
             .into_iter()
             .enumerate()
-            .filter(|(i, l)| !((*i < 2 || i + 2 >= n) && (is_folio(&l.text) || edge.get(&running_key(&l.text)).is_some_and(|&c| c >= least))))
+            .filter(|(i, l)| !((*i < 2 || i + 2 >= n) && ((is_folio(&l.text) && (numbered.contains(&at) || !capital(*i, l))) || edge.get(&running_key(&l.text)).is_some_and(|&c| c >= least))))
             .map(|(_, l)| l)
             .collect();
     }

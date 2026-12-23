@@ -306,8 +306,9 @@ export async function save(tab: Tab, saveAs = false): Promise<boolean> {
 const entered = new WeakSet<Tab>();
 
 async function saveNow(tab: Tab, saveAs: boolean): Promise<boolean> {
-  // The form field or text box still being typed in goes into the document first.
-  await settleEdits();
+  // The form field, text box or paragraph still being typed in goes into the document first. If it can't, that has been
+  // said, and nothing is saved: "Saved" over it would read as if it had been taken in.
+  if (!(await settleEdits(tab))) return false;
   const own = await saveOverride(tab, saveAs);
   if (own !== null) return own;
   if (!(await beforeSave(tab))) return false;

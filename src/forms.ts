@@ -235,20 +235,22 @@ export class FormLayer implements PageLayer {
     return trackEdit(this.setNow(src, w, value, revert));
   }
 
-  private async setNow(src: number, w: Widget, value: string, revert: () => void) {
+  /** False when the value wasn't taken. */
+  private async setNow(src: number, w: Widget, value: string, revert: () => void): Promise<boolean> {
     let r: FormChange;
     try {
       r = await api.widgetSet(this.docId, src, w.n, value);
     } catch (e) {
       revert();
       showToast(`Couldn't fill in ${w.name}: ${e}`);
-      return;
+      return false;
     }
     if (!r.accepted) {
       revert();
       showToast(`That isn't a valid value for "${w.name}"`);
     }
     this.changed(r);
+    return r.accepted;
   }
 
   private async toggle(src: number, w: Widget) {

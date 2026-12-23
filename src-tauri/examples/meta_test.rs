@@ -96,6 +96,30 @@ fn main() {
     check("two reports stay two after a page is deleted", at(8) == "9" && at(9) == "1" && at(10) == "2", format!("{:?}", &labels[..12.min(labels.len())]));
     engine.close(saved.doc_id);
 
+    // Pages moved between parts numbered apart (i ii iii, 1 to 7): the part a page is moved into carries on after it.
+    let moved = |name: &str, first: Vec<usize>| {
+        let p = format!("{tmp}/moved-{name}.pdf");
+        std::fs::copy(format!("{dir}/text-1000.pdf"), &p).unwrap();
+        let i = engine.open(&p).unwrap();
+        let d = engine.doc(i.doc_id).unwrap();
+        d.forms_init().unwrap();
+        d.set_page_labels(&[LabelRange { s: 0, st: "r".into(), p: String::new(), n: 1 }, LabelRange { s: 3, st: "D".into(), p: String::new(), n: 1 }]).unwrap();
+        drop(d);
+        let saved = engine.save(i.doc_id, first, vec![0; i.page_count], None).unwrap();
+        let l = engine.page_labels(saved.doc_id).unwrap().unwrap_or_default().join(" ");
+        engine.close(saved.doc_id);
+        l
+    };
+    for (name, order, want) in [
+        ("into-body", vec![0, 2, 3, 4, 5, 1, 6, 7, 8, 9], "i ii 1 2 3 iii 4 5 6 7"),
+        ("to-front", vec![9, 0, 1, 2, 3, 4, 5, 6, 7, 8], "7 i ii iii 1 2 3 4 5 6"),
+        ("starts-later", vec![5, 6, 1, 7, 8], "3 4 i 5 6"),
+        ("into-front", vec![0, 5, 1, 2, 3, 4, 6], "i 1 ii iii 2 3 4"),
+    ] {
+        let got = moved(name, order);
+        check(&format!("labels, page moved {name}"), got == want, got);
+    }
+
     println!("{}", if failures == 0 { "ALL PASSED".to_string() } else { format!("{failures} FAILED") });
     std::process::exit(failures);
 }

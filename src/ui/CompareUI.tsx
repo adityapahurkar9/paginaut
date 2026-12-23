@@ -204,12 +204,15 @@ function pick(i: number, from?: Side) {
 
 /** The kind of difference the list is narrowed to ("all": every kind). F7 and the arrows step through the same. */
 const compareKind = signal<ChangeKind | "all">("all");
+/** That kind, or all of them when this comparison has none of it (chosen in an earlier one: the list would be empty,
+ *  with no button to show the rest). */
+const shownKind = (changes: CompareChange[]) => (changes.some((c) => c.kind === compareKind.value) ? compareKind.value : "all");
 
 function step(dir: 1 | -1) {
   const changes = compare.value?.outcome?.changes ?? [];
-  // Only the differences the list shows (all of them when none of the chosen kind is left).
-  let ids = changes.map((_, i) => i).filter((i) => compareKind.value === "all" || changes[i].kind === compareKind.value);
-  if (!ids.length) ids = changes.map((_, i) => i);
+  // Only the differences the list shows.
+  const kind = shownKind(changes);
+  const ids = changes.map((_, i) => i).filter((i) => kind === "all" || changes[i].kind === kind);
   const n = ids.length;
   if (!n) return;
   const cur = compareSel.value;
@@ -695,7 +698,7 @@ function ChangeList({ s }: { s: CompareSession }) {
   const out = s.outcome;
   const sel = compareSel.value;
   const list = useRef<HTMLDivElement>(null);
-  const kinds = compareKind.value;
+  const kinds = shownKind(out?.changes ?? []);
   const setKinds = (k: ChangeKind | "all") => (compareKind.value = k);
   useEffect(() => {
     if (out) setAnchors(out.anchors);

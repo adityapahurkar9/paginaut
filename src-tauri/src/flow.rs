@@ -2,7 +2,7 @@
 //! pictures in reading order, without what only makes sense on a printed page (page numbers).
 
 use crate::engine::table::Table;
-use crate::engine::{roman_folio, Doc, Paragraph, Picture};
+use crate::engine::{numbered_in_capitals, roman_folio, roman_heading, Doc, Paragraph, Picture};
 
 pub enum Block {
     Para(Paragraph),
@@ -45,7 +45,8 @@ pub fn blocks(d: &Doc, index: usize) -> Result<Vec<Block>, String> {
         let raw = p.t.trim();
         let raw = if raw.len() >= 4 && raw.is_char_boundary(4) && raw[..4].eq_ignore_ascii_case("page") { raw[4..].trim() } else { raw };
         let numeric = !t.is_empty() && raw.split(['/', ' ']).filter(|w| !w.eq_ignore_ascii_case("of") && !w.is_empty()).all(|w| w.chars().all(|c| c.is_ascii_digit()) || roman_folio(w));
-        numeric && (p.r[1] > height * 0.88 || p.r[3] < height * 0.12)
+        // ("Page I" at the top is still the page's number; "I" alone can be a chapter's: see document.)
+        numeric && (p.r[1] > height * 0.88 || (p.r[3] < height * 0.12 && !roman_heading(p.t.trim())))
     };
     let paras: Vec<Paragraph> = d.paragraphs(index)?.into_iter().filter(|p| !page_number(p)).collect();
     let mut tables: Vec<Option<Table>> = d.tables(index)?.into_iter().map(Some).collect();
@@ -86,12 +87,18 @@ pub fn blocks(d: &Doc, index: usize) -> Result<Vec<Block>, String> {
     Ok(out)
 }
 
+/// A capital Roman numeral on its own at the top of a page `h` high (kept by `blocks`).
+fn top_numeral(p: &Paragraph, h: f32) -> bool {
+    p.r[3] < h * 0.12 && roman_heading(p.t.trim())
+}
+
 /// The pages `order` as blocks, without running headers and footers: the same text near the top or bottom of
 /// most pages. Calls `progress` per page; stops when it says so.
 pub fn document(d: &Doc, order: &[usize], progress: &mut dyn FnMut(usize, usize) -> bool) -> Result<Vec<Vec<Block>>, String> {
     let mut pages = Vec::with_capacity(order.len());
     let mut edges: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     let mut heights = Vec::with_capacity(order.len());
+    let mut capitals = Vec::new();
     for (k, &page) in order.iter().enumerate() {
         if !progress(k, order.len()) {
             return Err("stopped".into());
@@ -107,8 +114,22 @@ pub fn document(d: &Doc, order: &[usize], progress: &mut dyn FnMut(usize, usize)
                 }
             }
         }
+        for block in &blocks {
+            if let Block::Para(p) = block {
+                if top_numeral(p, h) {
+                    capitals.push((page, p.t.trim().to_string()));
+                }
+            }
+        }
         heights.push(h);
         pages.push(blocks);
+    }
+    // A capital numeral alone at the top is a chapter's, unless the pages around it are numbered on from it.
+    let numbered = numbered_in_capitals(&capitals);
+    for ((blocks, h), page) in pages.iter_mut().zip(&heights).zip(order) {
+        if numbered.contains(page) {
+            blocks.retain(|b| !matches!(b, Block::Para(p) if top_numeral(p, *h)));
+        }
     }
     if order.len() >= 2 {
         let many = (order.len() / 2).max(2);

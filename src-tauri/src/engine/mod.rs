@@ -1854,7 +1854,7 @@ impl Engine {
             // earlier bytes, so the file is written afresh. Except a signed file: its signatures cover those very
             // bytes, and only adding to the file keeps them valid.
             let deleted = (0..file_pages.min(d.page_count())).any(|i| !kept.contains(&i));
-            let afresh = (deleted || d.took_out.load(Ordering::Acquire)) && !inner.doc.sigs_json().is_ok_and(|j| j.contains("\"signed\":true"));
+            let afresh = (deleted || d.took_out.load(Ordering::Acquire)) && !inner.doc.has_signature();
             inner.doc.begin_op("Save");
             let prep = (|| -> Result<(), String> {
                 inner.doc.apply_page_edits(&rot, &order, file_pages)?;
@@ -2716,9 +2716,57 @@ pub(crate) fn roman_folio(w: &str) -> bool {
     tens.iter().any(|t| w.strip_prefix(t).is_some_and(|rest| ones.contains(&rest)))
 }
 
+/// A capital Roman numeral on its own at the top of a page: a chapter's number ("I", "XII") rather than the page's,
+/// which front matter carries in small letters. (At the foot of a page it's the page's.)
+pub(crate) fn roman_heading(w: &str) -> bool {
+    roman_folio(w) && w.starts_with(|c: char| c.is_ascii_uppercase())
+}
+
+/// What a numeral `roman_folio` takes comes to.
+fn roman_value(w: &str) -> i64 {
+    let digit = |c: char| match c.to_ascii_lowercase() {
+        'i' => 1,
+        'v' => 5,
+        'x' => 10,
+        'l' => 50,
+        _ => 0,
+    };
+    let v: Vec<i64> = w.chars().map(digit).collect();
+    v.iter().enumerate().map(|(i, &n)| if v.get(i + 1).is_some_and(|&next| next > n) { -n } else { n }).sum()
+}
+
+/// Of the pages (their place in the file) with a capital numeral on its own at the top, those where it's the page's
+/// number after all: a page next to it, or the one after that, has the numeral as many further on or back.
+pub(crate) fn numbered_in_capitals(tops: &[(usize, String)]) -> std::collections::HashSet<usize> {
+    let at: std::collections::HashMap<i64, i64> = tops.iter().map(|(p, w)| (*p as i64, roman_value(w))).collect();
+    at.iter().filter(|(p, v)| [-2, -1, 1, 2].iter().any(|d| at.get(&(**p + d)) == Some(&(**v + d)))).map(|(p, _)| *p as usize).collect()
+}
+
 #[cfg(test)]
 mod roman_tests {
-    use super::roman_folio;
+    use super::{numbered_in_capitals, roman_folio, roman_heading, roman_value};
+
+    #[test]
+    fn capitals_that_number_pages() {
+        for (w, n) in [("I", 1), ("iv", 4), ("IX", 9), ("XIV", 14), ("XL", 40), ("lxxxix", 89)] {
+            assert_eq!(roman_value(w), n, "{w}");
+        }
+        let pages = |tops: &[(usize, &str)]| {
+            let tops: Vec<_> = tops.iter().map(|(p, w)| (*p, w.to_string())).collect();
+            let mut v: Vec<_> = numbered_in_capitals(&tops).into_iter().collect();
+            v.sort();
+            v
+        };
+        // A preface numbered II to V (one page without its number), then chapters I and II.
+        assert_eq!(pages(&[(1, "II"), (2, "III"), (4, "V"), (6, "I"), (20, "II")]), [1, 2, 4]);
+        assert!(pages(&[(0, "I"), (12, "II"), (13, "IV")]).is_empty());
+    }
+
+    #[test]
+    fn chapter_numerals() {
+        assert!(roman_heading("I") && roman_heading("V") && roman_heading("XII"));
+        assert!(!roman_heading("i") && !roman_heading("xii") && !roman_heading("12") && !roman_heading("CV"));
+    }
 
     #[test]
     fn roman_page_numbers() {

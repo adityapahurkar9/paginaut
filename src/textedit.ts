@@ -5,7 +5,7 @@ import { api, type Paragraph, type Picture } from "./api";
 import { DOC_STEP } from "./edits";
 import { formsChanged } from "./forms";
 import type { LayerPage, PageLayer } from "./render/Viewer";
-import { showToast, type Tab } from "./store";
+import { keepText, showToast, trackEdit, type Tab } from "./store";
 
 /** The tab whose text is being edited (Tools › Edit text), or null. */
 export const textEdit = signal<Tab | null>(null);
@@ -129,15 +129,20 @@ function fitIn(box: Box, w: number, h: number): Box {
 }
 
 /** Changes a picture (one undo step) and redraws the page. */
-async function changePicture(tab: Tab, src: number, target: Box, action: 0 | 1 | 2 | 3, dest: Box, path: string | null, done: string) {
+function changePicture(tab: Tab, src: number, target: Box, action: 0 | 1 | 2 | 3, dest: Box, path: string | null, done: string) {
+  return trackEdit(changePictureNow(tab, src, target, action, dest, path, done));
+}
+async function changePictureNow(tab: Tab, src: number, target: Box, action: 0 | 1 | 2 | 3, dest: Box, path: string | null, done: string) {
   try {
     await api.pictureEdit(tab.info.value!.docId, src, target, action, dest, path);
     tab.history.push(DOC_STEP);
     tab.historyVersion.value++;
     formsChanged(tab, true);
     showToast(`${done} · Ctrl+Z to undo`);
+    return true;
   } catch (e) {
     showToast(`Couldn't change the picture: ${e}`, 6000);
+    return false;
   }
 }
 
@@ -189,9 +194,17 @@ function place(el: HTMLElement, r: Box) {
   Object.assign(el.style, { left: `${r[0]}px`, top: `${r[1]}px`, width: `${r[2] - r[0]}px`, height: `${r[3] - r[1]}px` });
 }
 
+/** A paragraph being edited. `sent`: its text is on its way into the page. */
+interface Editor {
+  src: number;
+  para: Paragraph;
+  box: HTMLDivElement;
+  sent?: boolean;
+}
+
 class EditLayer implements PageLayer {
   z = 25;
-  private open: { src: number; para: Paragraph; box: HTMLDivElement } | null = null;
+  private open: Editor | null = null;
   constructor(private tab: Tab) {}
 
   mount(page: LayerPage): HTMLElement {
@@ -375,19 +388,21 @@ class EditLayer implements PageLayer {
       color: p.c,
       textAlign: ({ l: "left", r: "right", c: "center", j: "justify" } as const)[p.a] ?? "left",
     });
+    const mine: Editor = { src, para: p, box };
     const grow = () => {
       box.style.height = "auto";
       box.style.height = `${box.scrollHeight}px`;
     };
     box.addEventListener("input", grow);
     box.addEventListener("keydown", (e) => {
-      e.stopPropagation();
+      // Ctrl+S goes on to the app: Save takes this paragraph's text in first (settleEdits).
+      if (!((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s")) e.stopPropagation();
       if (e.key === "Escape") {
         e.preventDefault();
-        this.cancel();
+        this.cancel(mine);
       } else if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
         e.preventDefault();
-        this.commit();
+        this.commit(mine);
       } else if (e.key === "Enter") {
         // A line break, not a new block.
         e.preventDefault();
@@ -403,9 +418,9 @@ class EditLayer implements PageLayer {
       document.execCommand("insertText", false, e.clipboardData?.getData("text/plain") ?? "");
     });
     box.addEventListener("pointerdown", (e) => e.stopPropagation());
-    box.addEventListener("blur", () => this.commit());
+    box.addEventListener("blur", () => this.commit(mine));
     root.append(box);
-    this.open = { src, para: p, box };
+    this.open = mine;
     requestAnimationFrame(() => {
       grow();
       box.focus();
@@ -418,34 +433,55 @@ class EditLayer implements PageLayer {
     });
   }
 
-  private cancel() {
-    const o = this.open;
-    this.open = null;
-    o?.box.remove();
+  private cancel(o: Editor) {
+    if (o.sent) return;
+    if (this.open === o) this.open = null;
+    // (Taking it out blurs it, which mustn't write it.)
+    o.sent = true;
+    keepText(o.box, null);
+    o.box.remove();
   }
 
-  /** Writes the open editor's text into the page (nothing if it wasn't changed). */
-  commit() {
-    const o = this.open;
-    if (!o) return;
-    this.open = null;
+  /** Writes an editor's text into the page (nothing if it wasn't changed). If that fails it stays open, with the text. */
+  commit(o = this.open) {
+    if (!o || o.sent) return;
+    o.sent = true;
+    if (this.open === o) this.open = null;
     const runs = runsOfEditor(o.box);
     const text = runs.map((r) => r[0]).join("").replace(/\s+$/, "");
-    if (runsKey(runs) === runsKey(runsOfParagraph(o.para))) return void o.box.remove();
+    if (runsKey(runs) === runsKey(runsOfParagraph(o.para))) {
+      keepText(o.box, null);
+      return o.box.remove();
+    }
     o.box.contentEditable = "false";
     const tab = this.tab;
     // Runs only when the styles are mixed or changed; plain text keeps the paragraph's own weight and style.
     const base = (o.para.b ? BOLD : 0) | (o.para.i ? ITALIC : 0);
     const styled = runs.some(([t, st]) => t.trim() && st !== base);
-    api
+    const done = api
       .editText(tab.info.value!.docId, o.src, { para: o.para, text, runs: styled ? runs : undefined })
       .then(() => {
         tab.history.push(DOC_STEP);
         tab.historyVersion.value++;
         formsChanged(tab, true);
         showToast(text.trim() ? "Text changed · Ctrl+Z to undo" : "Paragraph removed · Ctrl+Z to undo");
+        keepText(o.box, null);
+        o.box.remove();
+        return true;
       })
-      .catch((e) => showToast(`Couldn't change the text: ${e}`, 6000))
-      .finally(() => o.box.remove());
+      .catch((e) => {
+        const kept = o.box.isConnected;
+        keepText(o.box, kept ? tab : null);
+        showToast(`Couldn't change the text: ${String(e).replace(/\.?$/, ".")}${kept ? " What you typed is still there: press Esc to leave it out." : ""}`, 8000);
+        if (kept) {
+          o.sent = false;
+          o.box.contentEditable = "true";
+          this.open ??= o;
+          if (document.activeElement === document.body) o.box.focus();
+        }
+        return false;
+      });
+    // Saving and closing wait for it, and don't go on when it failed.
+    void trackEdit(done);
   }
 }

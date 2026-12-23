@@ -283,6 +283,7 @@ typedef ptrdiff_t (*fo_sign_cb)(void *user, const unsigned char *data, size_t le
 int fo_sign_page(fo_ctx *c, fo_page *p, int num, const float rect[4], fo_sign_cb cb, void *user, size_t max,
 	const char *const dn[5], const char *reason, const char *location,
 	const unsigned char *img, size_t img_len, int flags, int lock, int pdfa);
+int fo_has_signature(fo_ctx *c, fo_doc *d);
 char *fo_sigs_json(fo_ctx *c, fo_doc *d);
 int fo_sig_data(fo_ctx *c, fo_doc *d, int i, unsigned char **data, size_t *len, unsigned char **cms, size_t *cms_len);
 

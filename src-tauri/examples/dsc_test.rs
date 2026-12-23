@@ -3,7 +3,7 @@
 //! certificate store), signs again as a second signer, checks both, then
 //! checks that an edit after signing and a tampered byte are both caught.
 use paginaut_lib::dsc;
-use paginaut_lib::engine::{mupdf::SignRequest, Engine};
+use paginaut_lib::engine::{mupdf::{SignRequest, StampPart}, Engine, Protection, SaveOptions, StampPage};
 use serde_json::Value;
 
 fn check(engine: &Engine, path: &str) -> Vec<(Value, dsc::SigCheck)> {
@@ -21,6 +21,23 @@ fn check(engine: &Engine, path: &str) -> Vec<(Value, dsc::SigCheck)> {
         .collect();
     engine.close(info.doc_id);
     out
+}
+
+fn text(t: &str, size: f32, width: f32, valign: u8, matrix: [f32; 6]) -> StampPart {
+    StampPart {
+        text: Some(t.into()),
+        image: None,
+        font: Some("sans-serif".into()),
+        size,
+        color: [0.2, 0.2, 0.2],
+        bold: false,
+        align: Some("center".into()),
+        width,
+        height: 0.0,
+        valign,
+        matrix,
+        opacity: 1.0,
+    }
 }
 
 fn main() {
@@ -80,11 +97,101 @@ fn main() {
     let e = paginaut_lib::engine::mupdf::AnnotEdit { rect: Some([50.0, 50.0, 150.0, 90.0]), ..Default::default() };
     d.annot_edit(0, None, Some("Square"), e, false, "tester").unwrap();
     drop(d);
-    engine.save(info.doc_id, vec![0], vec![0], None).unwrap();
+    engine.save(info.doc_id, (0..info.page_count).collect(), vec![0; info.page_count], None).unwrap();
     engine.close(info.doc_id);
     for (s, v) in check(&engine, &edited) {
         println!("after edit: {} changed {} invalidAt {} | intact {}", s["name"], s["changed"], s["invalidAt"], v.intact);
     }
+
+    // What counts as the pages being changed after a signature: not a second signature or a comment (above), but new
+    // content, a turned page, or another page.
+    let pages = |path: &str| check(&engine, path).iter().map(|(s, _)| s["pages"].as_str().unwrap_or("?").to_string()).collect::<Vec<_>>();
+    assert_eq!(pages(&signed1), ["same"], "just signed");
+    assert_eq!(pages(&signed2), ["same", "same"], "a second signature");
+    assert_eq!(pages(&edited), ["same", "same"], "a comment");
+    let after = |name: &str, change: &dyn Fn(&paginaut_lib::engine::Doc), order: Vec<usize>, rot: Vec<i32>| {
+        let p = dir.join(format!("dsc-pages-{name}.pdf")).to_string_lossy().into_owned();
+        std::fs::copy(&signed2, &p).unwrap();
+        let info = engine.open(&p).unwrap();
+        let d = engine.doc(info.doc_id).unwrap();
+        d.forms_init().unwrap();
+        change(&d);
+        drop(d);
+        let saved = engine.save(info.doc_id, order, rot, None).unwrap();
+        engine.close(saved.doc_id);
+        pages(&p)
+    };
+    let n = {
+        let i = engine.open(&signed2).unwrap();
+        engine.close(i.doc_id);
+        i.page_count
+    };
+    let all: Vec<usize> = (0..n).collect();
+    let mut turned = vec![0; n];
+    turned[0] = 90;
+    assert_eq!(after("turned", &|_| (), all.clone(), turned), ["changed", "changed"], "a page turned");
+    if n > 1 {
+        // The last one: the signatures are on the first, and go with it.
+        assert_eq!(after("deleted", &|_| (), (0..n - 1).collect(), vec![0; n]), ["changed", "changed"], "a page deleted");
+    }
+    let stamp = |d: &paginaut_lib::engine::Doc| {
+        d.stamp_pages(&[StampPage { page: 0, parts: vec![text("Stamped", 12.0, 200.0, 0, [1.0, 0.0, 0.0, 1.0, 36.0, 36.0])] }], "Header", false, true).unwrap();
+    };
+    let fill = |d: &paginaut_lib::engine::Doc| {
+        for w in serde_json::from_str::<Vec<Value>>(&d.widgets_json(0).unwrap()).unwrap() {
+            let num = w["n"].as_i64().unwrap() as i32;
+            match w["t"].as_str() {
+                Some("text") => drop(d.widget_set(0, num, "7")),
+                Some("checkbox") => drop(d.widget_toggle(0, num)),
+                _ => {}
+            }
+        }
+    };
+    assert_eq!(after("filled", &fill, all.clone(), vec![0; n]), ["same", "same"], "a form filled in (where there is one)");
+    assert_eq!(after("stamped", &stamp, all.clone(), vec![0; n]), ["changed", "changed"], "text put on a page");
+
+    // The same with a file that needs a password: both versions are read with its key.
+    let locked = dir.join("dsc-locked.pdf").to_string_lossy().into_owned();
+    std::fs::copy(&src, &locked).unwrap();
+    let info = engine.open(&locked).unwrap();
+    let protect = Some(Protection { remove: false, user: "open1".into(), owner: "own1".into(), perms: -1 });
+    let saved = engine.save_with(info.doc_id, all.clone(), vec![0; n], None, SaveOptions { protect, ..Default::default() }).unwrap();
+    engine.close(saved.doc_id);
+    let unlock = || {
+        let i = engine.open(&locked).unwrap();
+        engine.unlock(i.doc_id, "open1").unwrap().expect("unlocks")
+    };
+    let pages_locked = || {
+        let i = unlock();
+        let list: Vec<Value> = serde_json::from_str(&engine.sigs_json(i.doc_id).unwrap()).unwrap();
+        engine.close(i.doc_id);
+        list.iter().filter(|s| s["signed"] == true).map(|s| s["pages"].as_str().unwrap_or("?").to_string()).collect::<Vec<_>>()
+    };
+    let info = unlock();
+    engine.sign(info.doc_id, None, 0, req("Paginaut Test Signer", [0.0; 4]), |data| cert.sign(data, 0)).unwrap();
+    engine.close(info.doc_id);
+    for (name, want) in [("filled", "same"), ("stamped", "changed")] {
+        let info = unlock();
+        let d = engine.doc(info.doc_id).unwrap();
+        d.forms_init().unwrap();
+        if name == "filled" {
+            let e = paginaut_lib::engine::mupdf::AnnotEdit { rect: Some([50.0, 50.0, 150.0, 90.0]), ..Default::default() };
+            d.annot_edit(0, None, Some("Square"), e, false, "tester").unwrap();
+            fill(&d);
+        } else {
+            stamp(&d);
+        }
+        drop(d);
+        let saved = engine.save(info.doc_id, all.clone(), vec![0; n], None).unwrap();
+        engine.close(saved.doc_id);
+        assert_eq!(pages_locked(), [want], "with a password: {name}");
+    }
+    let t = std::time::Instant::now();
+    let info = engine.open(dir.join("dsc-pages-stamped.pdf").to_str().unwrap()).unwrap();
+    engine.sigs_json(info.doc_id).unwrap();
+    engine.close(info.doc_id);
+    println!("opened and compared in {:?}", t.elapsed());
+    println!("pages changed after a signature: told apart ({n} pages)");
 
     // A changed byte inside the signed part: caught.
     let mut bytes = std::fs::read(&signed1).unwrap();

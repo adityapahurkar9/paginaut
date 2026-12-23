@@ -120,12 +120,30 @@ const PAGE_NUMBER = /^(page\s*)?([a-z]?-?\d+)(\s*(of|\/)\s*\d+)?$/i;
 // A Roman page number as front matter carries them: a real numeral, small (i to lxxxix), all in one case. Any word
 // of the Roman letters used to pass, so "CV", "Civil", "Mid" or "DVD" at the head of a page was left out.
 const ROMAN = /^(?=.)(?:lx{0,3}|xl|x{0,3})(?:ix|iv|v?i{0,3})$/;
-/** A line that is only a page number ("12", "Page 3 of 9", "A-4", "xii"). */
-export function isPageNumber(text: string): boolean {
+const oneRoman = (w: string) => (w === w.toLowerCase() || w === w.toUpperCase()) && ROMAN.test(w.toLowerCase());
+/**
+ * A line that is only a page number ("12", "Page 3 of 9", "A-4", "xii", "Page iv of 12"). At the `top` of a page a
+ * capital Roman numeral on its own ("I", "XII") is a chapter's number: front matter carries small ones.
+ */
+export function isPageNumber(text: string, top = false): boolean {
   const t = text.trim();
   if (PAGE_NUMBER.test(t)) return true;
-  const w = t.replace(/^page\s*/i, "");
-  return (w === w.toLowerCase() || w === w.toUpperCase()) && ROMAN.test(w.toLowerCase());
+  const m = /^(page\s*)?([ivxl]+)(?:\s*(?:of|\/)\s*(\d+|[ivxl]+))?$/i.exec(t);
+  if (!m || !oneRoman(m[2]) || (m[3] && !/^\d+$/.test(m[3]) && !oneRoman(m[3]))) return false;
+  return !(top && !m[1] && !m[3] && m[2] === m[2].toUpperCase());
+}
+
+const romanValue = (w: string) => {
+  const v = [...w.toLowerCase()].map((c) => ({ i: 1, v: 5, x: 10, l: 50 })[c] ?? 0);
+  return v.reduce((sum, n, i) => sum + ((v[i + 1] ?? 0) > n ? -n : n), 0);
+};
+/**
+ * Of the pages with a capital numeral on its own at the top (by place in the file), those where it's the page's number
+ * after all: a page next to it, or the one after that, has the numeral as many further on or back.
+ */
+export function numberedInCapitals(tops: Map<number, string>): Set<number> {
+  const at = new Map([...tops].map(([p, w]) => [p, romanValue(w)]));
+  return new Set([...at].filter(([p, v]) => [-2, -1, 1, 2].some((d) => at.get(p + d) === v + d)).map(([p]) => p));
 }
 
 /**
@@ -308,10 +326,13 @@ export class Analysis {
   readonly bodySize: number;
   private zoneCount = new Map<string, number>();
   private repeatMin: number;
+  /** Pages whose number is a capital numeral at the top. */
+  private capitals: Set<RawPage>;
 
   constructor(pages: (RawPage | undefined)[]) {
+    const tops = new Map<number, string>();
     const sizeChars = new Map<number, number>();
-    this.base = pages.map((raw) => {
+    this.base = pages.map((raw, page) => {
       if (!raw) return undefined;
       const pageArea = raw.w * raw.h;
       const texts: PageBase["texts"] = [];
@@ -334,11 +355,14 @@ export class Analysis {
           if (pics.some((p) => centreIn(t.box, p.box))) continue;
           const z = this.zone(raw, t);
           if (z) this.zoneCount.set(z, (this.zoneCount.get(z) ?? 0) + 1);
+          const w = t.runs.map((r) => r.t).join("");
+          if (z.startsWith("T:") && isPageNumber(w) && !isPageNumber(w, true)) tops.set(page, w.trim());
         }
       }
       return { raw, scan, texts, pics };
     });
     this.bodySize = dominant(sizeChars) || 10;
+    this.capitals = new Set([...numberedInCapitals(tops)].map((p) => pages[p]!));
     this.repeatMin = Math.max(3, Math.round(pages.length * 0.12));
   }
 
@@ -352,7 +376,7 @@ export class Analysis {
   private isRunning(raw: RawPage, t: TextItem) {
     const z = this.zone(raw, t);
     if (!z) return false;
-    if (isPageNumber(t.runs.map((r) => r.t).join(""))) return true;
+    if (isPageNumber(t.runs.map((r) => r.t).join(""), z.startsWith("T:") && !this.capitals.has(raw))) return true;
     return (this.zoneCount.get(z) ?? 0) >= this.repeatMin;
   }
 
