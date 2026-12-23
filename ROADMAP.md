@@ -933,6 +933,22 @@ themselves (docs/PLAY-DATA-SAFETY.md stays "no data collected").
 - [ ] More detail in the log when turned on in Settings
 - [ ] On Linux, tried in the running app (WebKitGTK): the pane, the crash offer, the issue form filled in
 
+## 0.9.20 (Windows, Linux) and Android 0.6.11: fixes from four reviews and from Codex's list
+Versions set 2026-12-23. No new features; every fix is in BUGS.md (the sections of 2026-12-23).
+- [x] Signatures: a signed file whose pages were changed after signing is told apart from one with only comments or
+      forms added; a crafted signed file can't crash Paginaut (MuPDF patched)
+- [x] Typed text (paragraphs, text boxes, form fields) is taken in by Save and closing, waits while a file is written, and
+      stays when it can't be put into the page
+- [x] Undo no longer breaks the font or picture added next; long words in Edit text aren't cut off
+- [x] Exports, Split and Save a copy: the old file is kept if the export fails, keeps its permissions, and is asked about
+- [x] Tests: tools/unit-test.mjs and tools/cli-test.mjs are in tools/test-all.ps1; tools/app-test.mjs drives the built app
+- [x] Android: a file read from the phone's storage is shared as a copy in cache/shared/, now on the build's list of what
+      Share may hand out (app/build.gradle.kts, res/xml/file_paths.xml)
+- [x] Built 2026-12-23: release/v0.9.20 (Windows installer, Linux .deb and AppImage from Ubuntu 22.04, each with its
+      .sig; latest.json; addons.json) and release/android/Paginaut_0.6.11.aab. tools/test-all.ps1, app-test.mjs and
+      staged_release passed; the .deb's and the AppImage's command line tested in Ubuntu
+- [ ] Play upload of 0.6.11
+
 ## 0.9.19 (Windows, Linux): web pages to PDF at browser quality, Paginaut in Open with for web pages
 Built 2026-12-10 (release/v0.9.19: Windows installer + .sig, latest.json, addons.json, Linux .deb + AppImage) and
 published as the latest GitHub release. Includes the 2026-12-10 code review fixes (BUGS.md): the hidden window

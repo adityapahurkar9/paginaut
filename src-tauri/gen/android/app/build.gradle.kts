@@ -132,7 +132,7 @@ apply(from = file("tauri.build.gradle.kts"))
 //
 // Every build stops if the merged manifest (the app's own plus every library's) asks for a permission
 // Paginaut doesn't use, opens a component to other apps, or shares more than the copies of opened
-// documents and a problem report. A library update can add any of these without a word; this says so and stops. MainActivity
+// documents, the copy of a file being shared and a problem report. A library update can add any of these without a word; this says so and stops. MainActivity
 // checks the permissions again when the app starts, and won't run with extra ones.
 val allowedPermissions = setOf(
     "android.permission.MANAGE_EXTERNAL_STORAGE",
@@ -176,13 +176,14 @@ tasks.configureEach {
             val app = doc.getElementsByTagName("application").item(0) as org.w3c.dom.Element
             if (!debug && app.getAttributeNS(ns, "debuggable") == "true") problems.add("is debuggable")
         }
-        // What Share may hand out: the cache's copies of opened documents, and a problem report the user shares
+        // What Share may hand out: the cache's copies of opened documents, the copy made of a file the user shares that
+        // is read from where it is (PaginautPlugin.share, cache/shared/), and a problem report the user shares
         // (PaginautPlugin.shareReport, cache/report/): nothing else.
         val paths = javax.xml.parsers.DocumentBuilderFactory.newInstance().newDocumentBuilder().parse(pathsXml)
         val entries = paths.documentElement.childNodes.let { n -> (0 until n.length).map { n.item(it) }.filterIsInstance<org.w3c.dom.Element>() }
         val shared = entries.map { it.tagName + ":" + it.getAttribute("path") }.toSet()
-        if (entries.size != 2 || shared != setOf("cache-path:docs/", "cache-path:report/")) {
-            problems.add("shares more than the copies of opened documents and a problem report (res/xml/file_paths.xml)")
+        if (entries.size != 3 || shared != setOf("cache-path:docs/", "cache-path:shared/", "cache-path:report/")) {
+            problems.add("shares more than the copies of opened documents, the copy of a file being shared and a problem report (res/xml/file_paths.xml)")
         }
         if (problems.isNotEmpty()) {
             throw GradleException(

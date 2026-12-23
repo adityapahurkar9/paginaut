@@ -11,7 +11,7 @@ from the "Report a problem" form (labels bug and from-app), with only the parts 
 
 ## Open
 
-### Fourth review: the fixes in the sections below (2026-12-23; fixed the same day, not released yet)
+### Fourth review: the fixes in the sections below (2026-12-23; fixed the same day; in 0.9.20 and Android 0.6.11)
 
 - [x] A text box opened while the file is saved lands on the wrong page when that save removes or moves pages; an
       existing comment being edited likewise. Seen in the app: typed on "Page 2.", written on "Page 3."
@@ -40,16 +40,17 @@ from the "Report a problem" form (labels bug and from-app), with only the parts 
       Fixed: it waits for the check, and asks when the check fails (dsc.ts, signaturesOf; app-test.mjs)
 - [x] Android: sharing a second outside file takes away the first one's copy, or puts another file of the same name in its
       place, before the other app has read it (PaginautPlugin.kt, share). Not tried on a phone
-      Fixed: each share has a folder of its own, removed after a day. Compiled, still not tried on a phone
+      Fixed: each share has a folder of its own, removed after a day. Tried on the Android 7 emulator (0.6.11): two files
+      called scan.pdf shared one after the other each keep their own copy, and both are gone two days later
 - [x] Older: a file replaced by a save or export gets its folder's permissions, not its own (engine/mod.rs, write_beside)
       Fixed: the new file has the old one's permissions from before anything is written into it, and a link stays a link
       (engine/mod.rs, same_permissions, take_place; unit test there)
 
 Run after these fixes: Windows: Rust unit tests 75, unit-test.mjs 34, cli-test.mjs 11, every engine suite, app-test.mjs 60.
 Linux (WSL): Rust unit tests 75, the sigpages, edit, select, redact and insert suites, cli-test.mjs 11. Android: the Kotlin
-code compiles; not run on a phone.
+code compiles; the sharing fix was tried on an emulator, the rest not run there.
 
-### Found while trying the fixes below in the app (2026-12-23; fixed the same day, not released yet)
+### Found while trying the fixes below in the app (2026-12-23; fixed the same day; in 0.9.20 and Android 0.6.11)
 
 - [x] After an undo, what's added next can be broken, and is saved that way. Edit text, Ctrl+Z, edit again: "3. Read b" is
       drawn as "3 F B E  C" and can't be read back. A picture added again after its undo leaves an empty space, and the
@@ -83,7 +84,7 @@ After the fixes in this section and the Codex ones: unit tests on Windows (73) a
 (11, both systems), all engine suites on Windows, five of them on Linux, and tools/app-test.mjs in the built app on Windows. For
 Android the engine compiles and the page builds; the Kotlin isn't compiled and nothing was run on a phone.
 
-### Third review: the fixes in the next section (2026-12-23; fixed the same day, not released yet)
+### Third review: the fixes in the next section (2026-12-23; fixed the same day; in 0.9.20 and Android 0.6.11)
 
 Done another way than the rounds before, which each closed the case found and left its neighbours: a test that fails
 first, then a rule that covers the kind. The check after a signature lists what may differ and warns for the rest; typed
@@ -122,7 +123,7 @@ Exporting a picture over an existing file (src-tauri/src/convert.rs)
 - [x] On Windows the file lost its own permissions and took the folder's. Windows' own ReplaceFile keeps them
 - [x] It failed on drives that can't flush a file, though the picture was written. Only real errors of the drive count
 
-### Review of the fixes below (2026-12-23; fixed the same day, not released yet)
+### Review of the fixes below (2026-12-23; fixed the same day; in 0.9.20 and Android 0.6.11)
 
 The fixes in the next section, reviewed in turn. After these: the unit tests pass on Windows and Linux (65 each), as do
 the eleven engine suites, dsc_test (five files), pdfa_keep_test and, on both systems, sigpages_test. The signature bar,
@@ -156,7 +157,7 @@ Other
 - [x] Page numbers in capital Roman numerals at the top of a page stayed in the text (Word, Markdown, Read and Book).
       Fixed: left out when a page one or two away is numbered on from them; a chapter's "I" is kept
 
-### Review of the fixes to the 2026-11-13 code review (2026-12-23; fixed the same day, not released yet)
+### Review of the fixes to the 2026-11-13 code review (2026-12-23; fixed the same day; in 0.9.20 and Android 0.6.11)
 
 A second pass over the six commits that fixed the whole-codebase review below (e24bcc7, fcc5f5b, 392512d, 766a1c8,
 89f288b, 367b3fb), looking for bugs in the fixes themselves. Each was checked against the code as it is at 0.9.19;
@@ -250,7 +251,7 @@ Found while fixing these
       "SAVED". Run. (engine edit_text, laid out in the paragraph's own width)
       Fixed with "a word longer than its paragraph was wide", in the first section above
 
-### Code review by Codex, 0.9.19 and Android 0.6.10 (found 2026-12-18; fixed 2026-12-23, not released yet)
+### Code review by Codex, 0.9.19 and Android 0.6.10 (found 2026-12-18; fixed 2026-12-23; in 0.9.20 and Android 0.6.11)
 
 Codex reviewed ac540f7 and reproduced 31 of these with the released Linux AppImage, the frontend in headless Chromium
 with Tauri commands faked, or the TypeScript in Node; 4 (12, 26, 27, 31) were traced in the source only. Its full report,
@@ -423,7 +424,7 @@ Android
       Fixed 2026-12-23: a file from outside the app's folders is shared as a copy from the cache, removed later
       (PaginautPlugin.kt, file_paths.xml). Not compiled and not tried on a phone yet
 
-### Windows (0.9.19; reported 2026-12-17; fixed 2026-12-23, not released yet)
+### Windows (0.9.19; reported 2026-12-17; fixed 2026-12-23; in 0.9.20 and Android 0.6.11)
 
 - [x] After recognizing text (OCR), selecting text on the page selects something other than the text under the
       cursor. Seen on an image-only flyer (a textile company's poster: two columns of feature lines in a box, a row
