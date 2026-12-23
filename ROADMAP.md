@@ -949,7 +949,7 @@ Versions set 2026-12-23. No new features; every fix is in BUGS.md (the sections 
       staged_release passed; the .deb's and the AppImage's command line tested in Ubuntu
 - [x] Published 2026-12-23: v0.9.20 as the latest GitHub release (releases/latest/download/latest.json checked: 0.9.20,
       all three platforms) and android-v0.6.11 (the Play bundle only; not latest)
-- [ ] Play upload of 0.6.11
+- [x] Play upload of 0.6.11 (2026-12-23)
 
 ## 0.9.19 (Windows, Linux): web pages to PDF at browser quality, Paginaut in Open with for web pages
 Built 2026-12-10 (release/v0.9.19: Windows installer + .sig, latest.json, addons.json, Linux .deb + AppImage) and
