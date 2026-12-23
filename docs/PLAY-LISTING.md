@@ -69,6 +69,22 @@ Paginaut is a reader: it doesn't edit, sign or fill in documents on Android. The
 
 About 2,050 characters.
 
+## What's new (500 characters at most)
+
+For the release being uploaded: Play Console › the release › Release notes. Only what changed on Android.
+
+0.6.11:
+
+```
+Fixes in this version:
+• Sharing now works for books and files that Paginaut opens from your phone's folders. Before, some couldn't be shared.
+• Different files with the same name each keep their own place.
+• Read and Book modes keep chapter numbers such as "I" and "V", and leave out page numbers such as "Page iv of 12".
+• The "Opening…" message no longer disappears before a file has opened.
+```
+
+394 characters.
+
 ## Graphics
 
 | Asset | Play's requirement | File |
