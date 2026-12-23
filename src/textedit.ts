@@ -5,7 +5,11 @@ import { api, type Paragraph, type Picture } from "./api";
 import { DOC_STEP } from "./edits";
 import { formsChanged } from "./forms";
 import type { LayerPage, PageLayer } from "./render/Viewer";
-import { keepText, showToast, trackEdit, type Tab } from "./store";
+import { sameParagraph, type Draft } from "./drafts";
+import { detach, moving, reattach } from "./draftbox";
+import { signaturesOf } from "./dsc";
+import { asksFor, signedKeys } from "./sigtext";
+import { activeTab, ask, editFailed, showToast, type Tab } from "./store";
 
 /** The tab whose text is being edited (Tools › Edit text), or null. */
 export const textEdit = signal<Tab | null>(null);
@@ -58,10 +62,53 @@ function runsKey(runs: Run[]) {
   return `${text.trim()}|${styles}`;
 }
 
-export function toggleTextEdit(tab: Tab) {
+/** The signatures the user agreed to lose, per tab (see signedKeys). */
+const told = new WeakMap<Tab, Set<string>>();
+/** Tabs being asked about now (Edit pressed again while it waits). */
+const asking = new WeakSet<Tab>();
+
+/** Changing the pages of a signed file makes its signatures invalid: asked first, once for the signatures it has (one
+ *  added later is asked about again). */
+async function mayChange(tab: Tab): Promise<boolean> {
+  if (asking.has(tab)) return false;
+  asking.add(tab);
+  try {
+    return await mayChangeNow(tab);
+  } finally {
+    asking.delete(tab);
+  }
+}
+async function mayChangeNow(tab: Tab): Promise<boolean> {
+  const id = tab.info.value?.docId;
+  if (id === undefined) return true;
+  // A large file's signatures take a while to check: until then it can't be told whether it's signed.
+  let slow = false;
+  const timer = window.setTimeout(() => ((slow = true), showToast("Checking the file's signatures first…", 60000)), 400);
+  const sigs = await signaturesOf(tab);
+  clearTimeout(timer);
+  if (slow) showToast("Signatures checked.", 1200);
+  // (Meanwhile another tab came forward, or this one shows another document.)
+  if (tab !== activeTab.value || tab.info.value?.docId !== id) return false;
+  const agreed = told.get(tab) ?? new Set<string>();
+  if (!asksFor(sigs, agreed)) return true;
+  const r = await ask(
+    "Change a signed file?",
+    `${sigs ? "This file is digitally signed." : "This file's signatures couldn't be checked: it may be digitally signed."} Changing its text or pictures means its signatures will no longer be valid. The signed file stays as it is if you save the changes with Save a copy.`,
+    [
+      { label: "Cancel", value: "cancel" },
+      { label: "Edit anyway", value: "edit", primary: true },
+    ],
+  );
+  if (r !== "edit" || tab.info.value?.docId !== id) return false;
+  told.set(tab, new Set([...agreed, ...signedKeys(sigs)]));
+  return true;
+}
+
+export async function toggleTextEdit(tab: Tab) {
   if (textEdit.value === tab) return stopTextEdit();
   if (!tab.info.value?.isPdf) return showToast("Only PDFs can be edited. Save this file as a PDF first (Save as PDF).", 4500);
   if (tab.mode.value !== "pages") return showToast("Switch to Single or Double view to edit text.", 4000);
+  if (!(await mayChange(tab)) || tab.mode.value !== "pages" || textEdit.value === tab) return;
   stopTextEdit();
   textEdit.value = tab;
   layer = new EditLayer(tab);
@@ -130,7 +177,7 @@ function fitIn(box: Box, w: number, h: number): Box {
 
 /** Changes a picture (one undo step) and redraws the page. */
 function changePicture(tab: Tab, src: number, target: Box, action: 0 | 1 | 2 | 3, dest: Box, path: string | null, done: string) {
-  return trackEdit(changePictureNow(tab, src, target, action, dest, path, done));
+  return tab.drafts.track(changePictureNow(tab, src, target, action, dest, path, done));
 }
 async function changePictureNow(tab: Tab, src: number, target: Box, action: 0 | 1 | 2 | 3, dest: Box, path: string | null, done: string) {
   try {
@@ -141,7 +188,7 @@ async function changePictureNow(tab: Tab, src: number, target: Box, action: 0 | 
     showToast(`${done} · Ctrl+Z to undo`);
     return true;
   } catch (e) {
-    showToast(`Couldn't change the picture: ${e}`, 6000);
+    editFailed(tab, `Couldn't change the picture: ${e}`, 6000);
     return false;
   }
 }
@@ -149,6 +196,7 @@ async function changePictureNow(tab: Tab, src: number, target: Box, action: 0 | 
 /** Tools › Insert › Picture: on the page in view, as large as fits in the middle 60% of it. */
 export async function addPicture(tab: Tab) {
   if (!tab.info.value?.isPdf) return showToast("Only PDFs can be edited. Save this file as a PDF first (Save as PDF).", 4500);
+  if (!(await mayChange(tab))) return;
   const pic = await pickPicture("Add a picture");
   if (!pic) return;
   const view = tab.page.value;
@@ -160,7 +208,7 @@ export async function addPicture(tab: Tab) {
   let dest = fitIn(room, pic.w, pic.h);
   if (dest[2] - dest[0] > natural[2]) dest = fitIn([(w - natural[2]) / 2, (h - natural[3]) / 2, (w + natural[2]) / 2, (h + natural[3]) / 2], pic.w, pic.h);
   await changePicture(tab, src, [0, 0, 0, 0], 3, dest, pic.path, "Picture added");
-  if (textEdit.value !== tab) toggleTextEdit(tab);
+  if (textEdit.value !== tab) await toggleTextEdit(tab);
 }
 
 const cache = new Map<string, Promise<Paragraph[]>>();
@@ -194,22 +242,25 @@ function place(el: HTMLElement, r: Box) {
   Object.assign(el.style, { left: `${r[0]}px`, top: `${r[1]}px`, width: `${r[2] - r[0]}px`, height: `${r[3] - r[1]}px` });
 }
 
-/** A paragraph being edited. `sent`: its text is on its way into the page. */
-interface Editor {
-  src: number;
+/** A paragraph being edited, as the page had it at `rev`. Its box is kept with it while its page is off the screen. */
+interface ParagraphDraft extends Draft {
   para: Paragraph;
+  rev: number;
   box: HTMLDivElement;
-  sent?: boolean;
 }
+const isParagraph = (d: Draft): d is ParagraphDraft => "para" in d;
 
 class EditLayer implements PageLayer {
   z = 25;
-  private open: Editor | null = null;
   constructor(private tab: Tab) {}
 
   mount(page: LayerPage): HTMLElement {
     const root = document.createElement("div");
     root.className = "te-root";
+    // What was being typed here when the page was drawn again, or went off the screen.
+    const drafts = this.tab.drafts.all().filter((d) => isParagraph(d) && d.src === page.src) as ParagraphDraft[];
+    for (const d of drafts) reattach(d.box, root);
+    const rev = this.tab.contentRev.value;
     void Promise.all([paragraphsOf(this.tab, page.src), picturesOf(this.tab, page.src)]).then(([paras, pics]) => {
       if (!paras.length && !pics.length && page.view === this.tab.page.value)
         showToast("Nothing to edit on this page. Scans need text recognition first (OCR).", 4500);
@@ -243,7 +294,8 @@ class EditLayer implements PageLayer {
         boxes.push({ z: p.z, el: b });
       }
       boxes.sort((a, b) => a.z - b.z);
-      root.append(...boxes.map((b) => b.el));
+      for (const d of drafts) this.follow(d, paras, rev);
+      root.prepend(...boxes.map((b) => b.el));
     });
     return root;
   }
@@ -348,8 +400,19 @@ class EditLayer implements PageLayer {
     window.addEventListener("pointerup", up);
   }
 
-  unmount(page: LayerPage) {
-    if (this.open?.src === page.src) this.commit();
+  unmount(_page: LayerPage, el: HTMLElement) {
+    for (const d of this.tab.drafts.all()) if (isParagraph(d) && el.contains(d.box)) detach(this.tab, d, d.box);
+  }
+
+  /** The page was changed since the paragraph was opened: goes to where it is now. False when it isn't there any more. */
+  private follow(d: ParagraphDraft, paras: Paragraph[], rev: number): boolean {
+    if (d.rev >= rev) return true;
+    const now = sameParagraph(paras, d.para);
+    if (!now) return false;
+    d.para = now;
+    d.rev = rev;
+    Object.assign(d.box.style, { left: `${now.r[0] - 2}px`, top: `${now.r[1] - 2}px` });
+    return true;
   }
 
   private edit(root: HTMLElement, src: number, p: Paragraph) {
@@ -388,7 +451,8 @@ class EditLayer implements PageLayer {
       color: p.c,
       textAlign: ({ l: "left", r: "right", c: "center", j: "justify" } as const)[p.a] ?? "left",
     });
-    const mine: Editor = { src, para: p, box };
+    const drafts = this.tab.drafts;
+    const mine: ParagraphDraft = { src, para: p, rev: this.tab.contentRev.value, box, write: () => this.write(mine), typing: () => document.activeElement === box };
     const grow = () => {
       box.style.height = "auto";
       box.style.height = `${box.scrollHeight}px`;
@@ -402,7 +466,7 @@ class EditLayer implements PageLayer {
         this.cancel(mine);
       } else if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
         e.preventDefault();
-        this.commit(mine);
+        void drafts.put(mine);
       } else if (e.key === "Enter") {
         // A line break, not a new block.
         e.preventDefault();
@@ -418,9 +482,9 @@ class EditLayer implements PageLayer {
       document.execCommand("insertText", false, e.clipboardData?.getData("text/plain") ?? "");
     });
     box.addEventListener("pointerdown", (e) => e.stopPropagation());
-    box.addEventListener("blur", () => this.commit(mine));
+    box.addEventListener("blur", () => !moving(box) && void drafts.put(mine));
+    drafts.add(mine);
     root.append(box);
-    this.open = mine;
     requestAnimationFrame(() => {
       grow();
       box.focus();
@@ -433,55 +497,56 @@ class EditLayer implements PageLayer {
     });
   }
 
-  private cancel(o: Editor) {
-    if (o.sent) return;
-    if (this.open === o) this.open = null;
-    // (Taking it out blurs it, which mustn't write it.)
-    o.sent = true;
-    keepText(o.box, null);
-    o.box.remove();
+  private cancel(d: ParagraphDraft) {
+    if (this.tab.drafts.writing(d)) return;
+    // (First: taking the box out blurs it, which mustn't write it.)
+    this.tab.drafts.drop(d);
+    d.box.remove();
   }
 
-  /** Writes an editor's text into the page (nothing if it wasn't changed). If that fails it stays open, with the text. */
-  commit(o = this.open) {
-    if (!o || o.sent) return;
-    o.sent = true;
-    if (this.open === o) this.open = null;
-    const runs = runsOfEditor(o.box);
+  /** Writes the paragraphs being typed in, but for those that couldn't be before: they wait for Save, or another try. */
+  commit() {
+    for (const d of this.tab.drafts.all()) if (isParagraph(d) && !d.failed) void this.tab.drafts.put(d);
+  }
+
+  /** Writes a paragraph's text into the page (nothing if it wasn't changed). If that fails its box stays, with the text. */
+  private async write(d: ParagraphDraft): Promise<boolean> {
+    const runs = runsOfEditor(d.box);
     const text = runs.map((r) => r[0]).join("").replace(/\s+$/, "");
-    if (runsKey(runs) === runsKey(runsOfParagraph(o.para))) {
-      keepText(o.box, null);
-      return o.box.remove();
+    if (runsKey(runs) === runsKey(runsOfParagraph(d.para))) {
+      d.box.remove();
+      return true;
     }
-    o.box.contentEditable = "false";
+    d.box.contentEditable = "false";
     const tab = this.tab;
-    // Runs only when the styles are mixed or changed; plain text keeps the paragraph's own weight and style.
-    const base = (o.para.b ? BOLD : 0) | (o.para.i ? ITALIC : 0);
-    const styled = runs.some(([t, st]) => t.trim() && st !== base);
-    const done = api
-      .editText(tab.info.value!.docId, o.src, { para: o.para, text, runs: styled ? runs : undefined })
-      .then(() => {
-        tab.history.push(DOC_STEP);
-        tab.historyVersion.value++;
-        formsChanged(tab, true);
-        showToast(text.trim() ? "Text changed · Ctrl+Z to undo" : "Paragraph removed · Ctrl+Z to undo");
-        keepText(o.box, null);
-        o.box.remove();
-        return true;
-      })
-      .catch((e) => {
-        const kept = o.box.isConnected;
-        keepText(o.box, kept ? tab : null);
-        showToast(`Couldn't change the text: ${String(e).replace(/\.?$/, ".")}${kept ? " What you typed is still there: press Esc to leave it out." : ""}`, 8000);
-        if (kept) {
-          o.sent = false;
-          o.box.contentEditable = "true";
-          this.open ??= o;
-          if (document.activeElement === document.body) o.box.focus();
-        }
-        return false;
-      });
-    // Saving and closing wait for it, and don't go on when it failed.
-    void trackEdit(done);
+    const doc = tab.info.value!.docId;
+    try {
+      // Other changes to the page can have moved it, and written where it was it would replace something else.
+      const rev = tab.contentRev.value;
+      if (d.rev < rev && !this.follow(d, await api.paragraphs(doc, d.src), rev)) throw "the paragraph isn't on the page any more";
+      // Runs only when the styles are mixed or changed; plain text keeps the paragraph's own weight and style.
+      const base = (d.para.b ? BOLD : 0) | (d.para.i ? ITALIC : 0);
+      const styled = runs.some(([t, st]) => t.trim() && st !== base);
+      await api.editText(doc, d.src, { para: d.para, text, runs: styled ? runs : undefined });
+    } catch (e) {
+      d.box.contentEditable = "true";
+      const how = d.box.isConnected ? "What you typed is still there: press Esc to leave it out." : `What you typed is kept: go to page ${this.pageOf(d.src)} with Edit text on to see it.`;
+      editFailed(tab, `Couldn't change the text: ${String(e).replace(/\.?$/, ".")} ${how}`, 8000);
+      if (d.box.isConnected && document.activeElement === document.body) d.box.focus();
+      return false;
+    }
+    // (In now: drawing the page again, next, mustn't put its box back.)
+    tab.drafts.drop(d);
+    d.box.remove();
+    tab.history.push(DOC_STEP);
+    tab.historyVersion.value++;
+    formsChanged(tab, true);
+    showToast(text.trim() ? "Text changed · Ctrl+Z to undo" : "Paragraph removed · Ctrl+Z to undo");
+    return true;
+  }
+
+  /** The number a page is shown at. */
+  private pageOf(src: number) {
+    return Math.max(0, this.tab.edits.value?.order.indexOf(src) ?? src) + 1;
   }
 }

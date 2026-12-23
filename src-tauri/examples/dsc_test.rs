@@ -109,6 +109,15 @@ fn main() {
     assert_eq!(pages(&signed1), ["same"], "just signed");
     assert_eq!(pages(&signed2), ["same", "same"], "a second signature");
     assert_eq!(pages(&edited), ["same", "same"], "a comment");
+    // Signed without locking the form: a comment is allowed. With it, it isn't.
+    let locks = |path: &str| check(&engine, path).iter().map(|(s, _)| s["lock"] == true).collect::<Vec<_>>();
+    assert_eq!(locks(&edited), [false, false], "signed without a lock");
+    let locked = dir.join("dsc-form-locked.pdf").to_string_lossy().into_owned();
+    let info = engine.open(src.to_str().unwrap()).unwrap();
+    engine.doc(info.doc_id).unwrap().forms_init().unwrap();
+    engine.sign(info.doc_id, Some(locked.clone()), 0, SignRequest { lock: true, ..req("Paginaut Test Signer", [300.0, 700.0, 520.0, 760.0]) }, |data| cert.sign(data, 0)).unwrap();
+    engine.close(info.doc_id);
+    assert_eq!(locks(&locked), [true], "signed with a lock");
     let after = |name: &str, change: &dyn Fn(&paginaut_lib::engine::Doc), order: Vec<usize>, rot: Vec<i32>| {
         let p = dir.join(format!("dsc-pages-{name}.pdf")).to_string_lossy().into_owned();
         std::fs::copy(&signed2, &p).unwrap();

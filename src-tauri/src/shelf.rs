@@ -77,7 +77,7 @@ fn walk(dir: &Path, depth: usize, found: &mut Vec<(String, u64, u64)>, seen: &mu
             }
         } else if kind(&path).is_some() {
             let Ok(meta) = e.metadata() else { continue };
-            let key = path.to_string_lossy().to_lowercase();
+            let key = crate::engine::path_key(&path.to_string_lossy());
             // Folders inside one another: each file once.
             if !seen.insert(key) {
                 continue;
@@ -129,4 +129,27 @@ pub async fn scan_books(app: AppHandle, folders: Vec<String>) -> Res<Value> {
         Ok(json!({ "items": items }))
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// "Book.epub" and "book.epub" are two books where the system says so (Linux), one file elsewhere; a folder
+    /// chosen twice gives each once.
+    #[test]
+    fn names_apart_by_case() {
+        let dir = std::env::temp_dir().join(format!("paginaut-shelf-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, text) in [("Book.epub", "one"), ("book.epub", "two"), ("notes.txt", "no book")] {
+            std::fs::write(dir.join(name), text).unwrap();
+        }
+        let there = std::fs::read_dir(&dir).unwrap().count() - 1;
+        let (mut found, mut seen) = (Vec::new(), HashSet::new());
+        walk(&dir, 0, &mut found, &mut seen);
+        walk(&dir, 0, &mut found, &mut seen);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(found.len(), there);
+        assert_eq!(there, if cfg!(any(windows, target_os = "macos")) { 1 } else { 2 });
+    }
 }

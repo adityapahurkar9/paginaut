@@ -8,12 +8,80 @@ import { bumpRev } from "./render/RenderManager";
 import type { LayerPage, PageLayer } from "./render/Viewer";
 import { DOC_STEP } from "./edits";
 import { refreshAnnots } from "./annots";
-import { settings, showToast, trackEdit, type Tab } from "./store";
+import { activeTab, editFailed, settings, showToast, type Tab } from "./store";
+import { nearest, type Draft } from "./drafts";
 
 let listIds = 0;
 const FF_READONLY = 1, FF_REQUIRED = 2, FF_MULTILINE = 1 << 12, FF_PASSWORD = 1 << 13, FF_COMB = 1 << 24, FF_EDIT = 1 << 18;
 
 type FieldEl = HTMLElement & { _w?: Widget; _src?: number };
+
+/** A field's value typed or chosen while the file was being saved: shown in the field, and put in the form after. */
+interface FieldDraft extends Draft {
+  name: string;
+  r: number[];
+  value: string;
+}
+const isValue = (d: Draft): d is FieldDraft => "value" in d;
+const isAt = (a: number[], b: number[]) => a.every((v, i) => Math.abs(v - b[i]) < 0.1);
+const waitingFor = (tab: Tab, src: number, w: Widget) =>
+  tab.drafts.all().find((d): d is FieldDraft => isValue(d) && d.src === src && d.name === w.name && isAt(d.r, w.r));
+
+/** Puts `value` in the field once the file is saved. (By name and place: a file written anew numbers its fields afresh.) */
+function setLater(tab: Tab, src: number, w: Widget, value: string) {
+  let d = waitingFor(tab, src, w);
+  if (d) d.value = value;
+  else {
+    const mine: FieldDraft = (d = { src, name: w.name, r: w.r, value, write: () => putValue(tab, mine) });
+    tab.drafts.add(mine);
+  }
+  void tab.drafts.put(d);
+}
+
+async function putValue(tab: Tab, d: FieldDraft): Promise<boolean> {
+  try {
+    const doc = tab.info.value!.docId;
+    const w = nearest(await api.widgets(doc, d.src), d.r, (x) => x.name === d.name);
+    if (!w) throw "it isn't on the page any more";
+    const r = await api.widgetSet(doc, d.src, w.n, d.value);
+    // (In, or refused: from here on the field shows what the form has.)
+    tab.drafts.drop(d);
+    if (r.accepted) fieldChanged(tab, r);
+    else editFailed(tab, `That isn't a valid value for "${d.name}"`);
+    if (!r.accepted) layers.get(tab)?.refresh();
+    return r.accepted;
+  } catch (e) {
+    tab.drafts.drop(d);
+    layers.get(tab)?.refresh();
+    editFailed(tab, `Couldn't fill in ${d.name}: ${e}`);
+    return false;
+  }
+}
+
+/** The field that was being typed in when the page's fields were made anew: the caret goes back there. */
+let caret: { tab: Tab; src: number; name: string; r: number[]; from: number | null; to: number | null } | null = null;
+
+/** The fields of `tab`'s pages are about to be made anew: what's being typed in one is kept, and the caret's place. `at`:
+ *  the pages' new places (see Drafts.moved, which moves what's kept). */
+export function keepTyped(tab: Tab, at?: (src: number) => number | undefined) {
+  const input = document.activeElement;
+  const el = input?.closest<FieldEl>(".fw");
+  if (tab === activeTab.value && el?._w && el._src !== undefined && (input instanceof HTMLInputElement || input instanceof HTMLTextAreaElement) && !input.readOnly) {
+    const w = el._w;
+    if (input.value !== (waitingFor(tab, el._src, w)?.value ?? w.v)) setLater(tab, el._src, w, input.value);
+    const src = at ? at(el._src) : el._src;
+    if (src !== undefined) caret = { tab, src, name: w.name, r: w.r, from: input.selectionStart, to: input.selectionEnd };
+  }
+  if (at) layers.get(tab)?.forget();
+}
+
+/** After an edit: one undo step, the pages and fields show the new values. */
+function fieldChanged(tab: Tab, r: FormChange) {
+  if (!r.accepted) return;
+  tab.history.push(DOC_STEP);
+  tab.historyVersion.value++;
+  formsChanged(tab, r.changed);
+}
 
 /** What clicking a signature field does (set by the signing module). */
 let signatureClick: ((tab: Tab, src: number, w: Widget) => void) | null = null;
@@ -53,6 +121,11 @@ export class FormLayer implements PageLayer {
     this.roots.delete(el);
   }
 
+  /** The pages have other places in the file now. */
+  forget() {
+    this.cache.clear();
+  }
+
   /** Values changed in the engine (a calculation, undo…): update the fields in view, in place. */
   refresh() {
     this.cache.clear();
@@ -74,8 +147,25 @@ export class FormLayer implements PageLayer {
       }
       existing.delete(key);
       this.update(el, w);
+      this.refocus(el, page.src, w);
     }
     for (const el of existing.values()) el.remove();
+  }
+
+  /** The caret back in the field it was in. */
+  private refocus(el: FieldEl, src: number, w: Widget) {
+    const c = caret;
+    if (!c || c.tab !== this.tab || c.src !== src || c.name !== w.name || !isAt(c.r, w.r)) return;
+    // (The one it was in is still there: it'll be made anew yet. Or the user went elsewhere.)
+    if (document.activeElement !== document.body || !el.isConnected) return;
+    caret = null;
+    const input = (el.matches("input, textarea") ? el : el.querySelector("input")) as HTMLInputElement | null;
+    if (!input) return;
+    const typed = input.value;
+    input.focus({ preventScroll: true });
+    // (Focusing can put the plain value in the place of the formatted one: not over what was typed.)
+    if (waitingFor(this.tab, src, w)) input.value = typed;
+    if (c.from !== null) input.setSelectionRange(c.from, c.to);
   }
 
   private create(w: Widget, src: number): FieldEl {
@@ -103,7 +193,7 @@ export class FormLayer implements PageLayer {
         }
         const commit = () => {
           const cur = (el as FieldEl)._w;
-          if (!cur || input.value === cur.v || input.value === cur.fv) return;
+          if (!cur || (!waitingFor(this.tab, src, cur) && (input.value === cur.v || input.value === cur.fv))) return;
           void this.set(src, cur, input.value, () => (input.value = cur.v));
         };
         // Edit the plain value; show it formatted the rest of the time.
@@ -154,7 +244,7 @@ export class FormLayer implements PageLayer {
           input.setAttribute("list", list.id);
           input.addEventListener("change", () => {
             const cur = (el as FieldEl)._w;
-            if (cur && input.value !== cur.v) void this.set(src, cur, input.value, () => (input.value = cur.v));
+            if (cur && (input.value !== cur.v || waitingFor(this.tab, src, cur))) void this.set(src, cur, input.value, () => (input.value = cur.v));
           });
           const wrap = document.createElement("div");
           wrap.append(input, list);
@@ -201,12 +291,15 @@ export class FormLayer implements PageLayer {
     const old = el._w;
     el._w = w;
     const focused = document.activeElement === el || el.contains(document.activeElement);
+    // One that waits for the save to end is shown, not the form's own yet.
+    const typed = waitingFor(this.tab, el._src ?? -1, w)?.value;
+    const value = typed ?? w.v;
     if (w.t === "text") {
       const input = el as unknown as HTMLInputElement;
       // A focused field keeps what you're typing, unless it still shows the old value (undo, a calculation).
       const untouched = !old || input.value === old.v || input.value === old.fv;
-      if (!focused) input.value = w.fv ?? w.v;
-      else if (untouched) input.value = w.v;
+      if (!focused) input.value = typed ?? w.fv ?? w.v;
+      else if (untouched) input.value = value;
     }
     else if (w.t === "checkbox" || w.t === "radio") {
       el.classList.toggle("on", !!w.on);
@@ -221,18 +314,20 @@ export class FormLayer implements PageLayer {
           sel.dataset.opts = sig;
         }
         // A value that isn't one of the choices (typed into an editable list elsewhere).
-        if (w.v && ![...sel.options].some((o) => o.value === w.v)) sel.append(new Option(w.v, w.v));
-        if (!focused) sel.value = w.v;
+        if (value && ![...sel.options].some((o) => o.value === value)) sel.append(new Option(value, value));
+        if (!focused) sel.value = value;
       } else {
         const input = el.querySelector("input")!;
         el.querySelector("datalist")!.replaceChildren(...opts.map(([label]) => new Option(label)));
-        if (!focused) input.value = w.v;
+        if (!focused) input.value = value;
       }
     }
   }
 
   private set(src: number, w: Widget, value: string, revert: () => void) {
-    return trackEdit(this.setNow(src, w, value, revert));
+    // The file is being written: it goes in after that, and stays in the field till then.
+    if (this.tab.drafts.held) return setLater(this.tab, src, w, value);
+    return this.tab.drafts.track(this.setNow(src, w, value, revert));
   }
 
   /** False when the value wasn't taken. */
@@ -242,32 +337,23 @@ export class FormLayer implements PageLayer {
       r = await api.widgetSet(this.docId, src, w.n, value);
     } catch (e) {
       revert();
-      showToast(`Couldn't fill in ${w.name}: ${e}`);
+      editFailed(this.tab, `Couldn't fill in ${w.name}: ${e}`);
       return false;
     }
     if (!r.accepted) {
       revert();
-      showToast(`That isn't a valid value for "${w.name}"`);
+      editFailed(this.tab, `That isn't a valid value for "${w.name}"`);
     }
-    this.changed(r);
+    fieldChanged(this.tab, r);
     return r.accepted;
   }
 
   private async toggle(src: number, w: Widget) {
     try {
-      this.changed(await api.widgetToggle(this.docId, src, w.n));
+      fieldChanged(this.tab, await api.widgetToggle(this.docId, src, w.n));
     } catch (e) {
       showToast(`Couldn't change ${w.name}: ${e}`);
     }
-  }
-
-  /** After an edit: one undo step, the pages and fields show the new values. */
-  private changed(r: FormChange) {
-    if (!r.accepted) return;
-    const tab = this.tab;
-    tab.history.push(DOC_STEP);
-    tab.historyVersion.value++;
-    formsChanged(tab, r.changed);
   }
 }
 
@@ -296,6 +382,7 @@ export async function initForms(tab: Tab) {
   tab.forms.value = res;
   const viewer = tab.viewer;
   const old = layers.get(tab);
+  keepTyped(tab);
   if (old) viewer?.removeLayer(old);
   layers.delete(tab);
   if (!res.fields || !viewer) {

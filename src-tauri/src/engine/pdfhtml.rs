@@ -48,7 +48,7 @@ pub fn as_pdf(path: &str, temp: &Path) -> Option<String> {
     }
     let script = Pinned::script(&Source::read(path)?, usize::MAX)?;
     let part = part_file(temp, "book", key);
-    let made = super::mupdf::pinned_pdf(path, &script, &part.to_string_lossy()).is_ok() && std::fs::rename(&part, &out).is_ok();
+    let made = super::mupdf::pinned_pdf(path, &script, &part.to_string_lossy()).is_ok() && super::rename_new(&part, &out).is_ok();
     if !made {
         let _ = std::fs::remove_file(&part);
     }
@@ -146,7 +146,7 @@ pub fn preview(path: &str, temp: &Path) -> Option<Preview> {
         return None;
     }
     let pdf = part.with_extension("pdf");
-    std::fs::rename(&part, &pdf).ok()?;
+    super::rename_new(&part, &pdf).ok()?;
     Some(Preview { pdf: pdf.to_string_lossy().into_owned(), title: element_text(&src.opf, "dc:title"), author: element_text(&src.opf, "dc:creator"), pages: src.page_count() })
 }
 

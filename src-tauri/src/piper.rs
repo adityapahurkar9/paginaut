@@ -176,8 +176,8 @@ impl Voices {
             Ok(())
         });
         let r = r.and_then(|_| {
-            std::fs::rename(&model, self.model(id)).map_err(|e| e.to_string())?;
-            std::fs::rename(&config, self.config(id)).map_err(|e| e.to_string())
+            crate::engine::rename_new(&model, self.model(id)).map_err(|e| e.to_string())?;
+            crate::engine::rename_new(&config, self.config(id)).map_err(|e| e.to_string())
         });
         if r.is_err() {
             let _ = std::fs::remove_file(&model);
@@ -232,7 +232,7 @@ impl Voices {
                 return Err(format!("The Piper download had no {PIPER}."));
             }
             let _ = std::fs::remove_dir_all(self.runtime());
-            std::fs::rename(&fresh, self.runtime()).map_err(|e| e.to_string())
+            crate::engine::rename_new(&fresh, self.runtime()).map_err(|e| e.to_string())
         })();
         let _ = std::fs::remove_file(&zip);
         if r.is_err() {

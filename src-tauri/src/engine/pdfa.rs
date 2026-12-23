@@ -650,7 +650,6 @@ impl Engine {
             return Err("Enter the permissions password first (Properties, Protection): a PDF/A file can't keep this file's protection, and only its owner can take it off.".into());
         }
         let tmp = super::temp_path(id, "pdfa");
-        let written = format!("{out}.paginaut-tmp");
         let res = (|| -> Result<Saved, String> {
             let unchanged = order.len() == d.page_count() && order.iter().enumerate().all(|(i, &p)| i == p) && rot.iter().all(|&r| r == 0);
             let pdf = d.inner.lock().doc.is_pdf();
@@ -682,14 +681,12 @@ impl Engine {
             let (spec, substitutes) = choose_fonts(&needs.fonts, find);
             let mut done: Done = serde_json::from_str(&doc.pdfa_fix(part, &spec, &now_dates(), false)?).map_err(|e| e.to_string())?;
             done.lost_pages = lost;
-            doc.save_pdf_with(&written, Some(None), false)?;
+            super::write_beside(out, |t| doc.save_pdf_with(t, Some(None), false))?;
             drop(doc);
-            std::fs::rename(&written, out).or_else(|_| std::fs::copy(&written, out).map(|_| ())).map_err(|e| format!("Couldn't write {out}: {e}"))?;
             let left = self.pdfa_check_file(out, part)?;
             Ok(Saved { path: out.to_string(), done: done_text(&done, part), substitutes, left })
         })();
         let _ = std::fs::remove_file(&tmp);
-        let _ = std::fs::remove_file(&written);
         res
     }
 }

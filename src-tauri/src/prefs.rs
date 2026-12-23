@@ -81,7 +81,7 @@ pub async fn storage_write(app: AppHandle, json: String) -> crate::app::Res<()> 
         // Whole or not at all: a half-written file would lose everything in it.
         let (tmp, file) = (dir.join("storage.tmp"), dir.join("storage.json"));
         write_private(&tmp, json.as_bytes()).map_err(|e| e.to_string())?;
-        std::fs::rename(&tmp, &file).map_err(|e| e.to_string())?;
+        crate::engine::rename_new(&tmp, &file).map_err(|e| e.to_string())?;
         // The settings are in storage.json now.
         let _ = std::fs::remove_file(dir.join("settings.json"));
         Ok(())

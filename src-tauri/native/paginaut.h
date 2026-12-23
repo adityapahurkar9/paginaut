@@ -108,7 +108,7 @@ int fo_pdf_can_save_incrementally(fo_ctx *c, fo_doc *d);
 int fo_pdf_save(fo_ctx *c, fo_doc *d, const char *path, int incremental);
 /* Writes any document as a new PDF with the given page order and extra rotations. */
 int fo_convert_to_pdf(fo_ctx *c, fo_doc *d, const char *path, const int *order, int count, const int *rot);
-int fo_write_document(fo_ctx *c, fo_doc *d, const char *path, const char *format, const char *options, const int *order, int count, const int *rot);
+int fo_write_document(fo_ctx *c, fo_doc *d, const char *path, const char *format, const char *options, const int *order, int count, const int *rot, const volatile unsigned char *stop);
 
 /* Appends pages[0..count) of src (any format) to the end of PDF d, as part of
  * the current undo operation (see fo_pdf_begin_op). PDF pages keep their

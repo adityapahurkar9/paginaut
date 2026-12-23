@@ -7,8 +7,10 @@ import { effect, signal } from "@preact/signals";
 import { api, type Annot, type AnnotProps, type Quad } from "./api";
 import { DOC_STEP } from "./edits";
 import { formsChanged } from "./forms";
+import { nearest, type Draft } from "./drafts";
+import { detach, moving, reattach } from "./draftbox";
 import type { LayerPage, PageLayer } from "./render/Viewer";
-import { keepText, activeTab, settings, showToast, trackEdit, updateSettings, type Tab } from "./store";
+import { activeTab, editFailed, settings, showToast, updateSettings, type Tab } from "./store";
 
 export type AnnotTool =
   | "highlight" | "underline" | "strike" | "area" | "pen" | "note" | "text" | "rect" | "ellipse" | "line" | "arrow"
@@ -86,7 +88,7 @@ export async function editAnnot(tab: Tab, src: number, req: { num?: number; kind
     formsChanged(tab, r.changed);
     return r.num;
   } catch (e) {
-    showToast(`Couldn't change the annotation: ${e}`);
+    editFailed(tab, `Couldn't change the annotation: ${e}`);
     return null;
   }
 }
@@ -166,6 +168,12 @@ export function straighten(a: [number, number], b: [number, number]): [number, n
 
 // ---------------------------------------------------------------- the layer
 
+/** A text box being typed in. Its box is kept with it while its page is off the screen. */
+interface BoxDraft extends Draft {
+  box: HTMLTextAreaElement;
+}
+const isBox = (d: Draft): d is BoxDraft => "box" in d && d.box instanceof HTMLTextAreaElement;
+
 const RECT_TYPES = new Set(["Square", "Circle", "FreeText", "Stamp", "Text", "Ink", "Line", "Polygon", "PolyLine", "FileAttachment", "Sound", "Caret"]);
 const RESIZABLE = new Set(["Square", "Circle", "FreeText", "Stamp"]);
 const SVG = "http://www.w3.org/2000/svg";
@@ -197,11 +205,14 @@ class AnnotLayer implements PageLayer {
     this.roots.set(root, page);
     root.addEventListener("pointerdown", (e) => this.onDown(e, page, root));
     void this.annots(page.src).then((list) => this.fill(root, page, list));
+    // What was being typed here when the page went off the screen.
+    for (const d of this.tab.drafts.all()) if (isBox(d) && d.src === page.src) reattach(d.box, root);
     return root;
   }
 
   unmount(_page: LayerPage, el: HTMLElement) {
     this.roots.delete(el);
+    for (const d of this.tab.drafts.all()) if (isBox(d) && el.contains(d.box)) detach(this.tab, d, d.box);
   }
 
   /** Invisible hit areas over each annotation, plus the selection frame. */
@@ -331,40 +342,52 @@ class AnnotLayer implements PageLayer {
     ta.addEventListener("keydown", (e) => {
       // Ctrl+S goes on to the app: Save takes this box's text in first (settleEdits).
       if (!((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s")) e.stopPropagation();
-      if (e.key !== "Escape") return;
+      if (e.key !== "Escape" || drafts.writing(d)) return;
       // After its text couldn't be taken in, Esc leaves it out.
-      if (failed) done = true, keepText(ta, null), ta.remove();
+      if (d.failed) drafts.drop(d), ta.remove();
       else ta.blur();
     });
-    let done = false, failed = false;
-    /** False when the text couldn't be taken in: the box stays, with it. */
-    const commit = async (): Promise<boolean> => {
-      if (done) return true;
-      done = true;
-      const text = ta.value.trim();
-      const taken = await write(text);
-      const keep = !taken && ta.isConnected;
-      keepText(ta, keep ? this.tab : null);
-      if (!keep) {
-        ta.remove();
+    const drafts = this.tab.drafts;
+    const d: BoxDraft = {
+      src: page.src,
+      box: ta,
+      typing: () => document.activeElement === ta,
+      // (Nothing can be typed while it's on its way: it would be gone with the box.) False: the box stays, with its text.
+      write: async () => {
+        ta.readOnly = true;
+        const taken = await write(ta.value.trim());
+        if (taken) ta.remove();
+        else {
+          ta.readOnly = false;
+          if (ta.isConnected && document.activeElement === document.body) ta.focus();
+        }
         return taken;
-      }
-      done = false;
-      failed = true;
-      if (document.activeElement === document.body) ta.focus();
-      return false;
+      },
     };
+    drafts.add(d);
+    const opened = this.tab.info.value;
     const write = async (text: string): Promise<boolean> => {
       if (a) {
-        if (!text) return (await editAnnot(this.tab, page.src, { num: a.n, delete: true })) !== null;
-        if (text !== a.text) return (await editAnnot(this.tab, page.src, { num: a.n, props: { contents: text } })) !== null;
+        if (text === a.text) return true;
+        let num = a.n;
+        // Saved since: a file written anew numbers its comments afresh.
+        if (this.tab.info.value !== opened) {
+          const was = a;
+          const now = nearest(await api.annots(this.tab.info.value!.docId, d.src).catch(() => []), was.r, (x) => x.t === was.t && x.text === was.text);
+          if (!now) {
+            editFailed(this.tab, "Couldn't change the text box: it isn't on the page any more.");
+            return false;
+          }
+          num = now.n;
+        }
+        return (await editAnnot(this.tab, d.src, text ? { num, props: { contents: text } } : { num, delete: true })) !== null;
       } else if (text) {
         // Grow the box to fit the text.
         const lines = text.split("\n");
         const size = st.fontSize;
         const w = Math.max(40, Math.min(page.w - r[0] - 4, Math.max(...lines.map((l) => l.length)) * size * 0.55 + 8));
         const h = lines.length * size * 1.25 + 6;
-        const n = await editAnnot(this.tab, page.src, {
+        const n = await editAnnot(this.tab, d.src, {
           kind: "FreeText",
           props: { rect: [r[0], r[1], r[0] + w, r[1] + h], contents: text, font: ["Helv", size, hexToRgb(st.color)] },
         });
@@ -372,7 +395,7 @@ class AnnotLayer implements PageLayer {
       }
       return true;
     };
-    ta.addEventListener("blur", () => void trackEdit(commit()));
+    ta.addEventListener("blur", () => !moving(ta) && void drafts.put(d));
     root.append(ta);
     requestAnimationFrame(() => ta.focus());
   }

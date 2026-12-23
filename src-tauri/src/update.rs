@@ -252,7 +252,7 @@ pub fn download(dir: &Path, cancel: &AtomicBool, progress: &mut dyn FnMut(u64, u
             None => return Err("The download's signature doesn't say which version it is, so it wasn't installed.".to_string()),
         }
         let _ = std::fs::remove_file(&dest);
-        std::fs::rename(&part, &dest).map_err(|e| e.to_string())
+        crate::engine::rename_new(&part, &dest).map_err(|e| e.to_string())
     });
     if res.is_err() {
         let _ = std::fs::remove_file(&part);

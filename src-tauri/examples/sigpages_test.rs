@@ -121,6 +121,53 @@ fn main() {
             _ => "no signature found".into(),
         }
     };
+    // What a signature locks. MuPDF notes a list of no fields in every signature it makes: that locks nothing.
+    let limits = |name: &str, field: &str, sig: &str, want: (bool, i64)| -> bool {
+        let mut o = base();
+        for (n, body) in o.iter_mut() {
+            if *n == 20 {
+                *body = body.replace("/FT/Sig", &format!("/FT/Sig{field}")).into();
+            } else if *n == 21 {
+                *body = body.replace("/Type/Sig/", &format!("/Type/Sig{sig}/")).into();
+            }
+        }
+        o.push((60, "[]".into()));
+        o.push((61, "[(Name)]".into()));
+        let p = format!("{tmp}/lock-{}.pdf", name.replace(|c: char| !c.is_ascii_alphanumeric(), "-"));
+        std::fs::write(&p, &signed("", &o).bytes).unwrap();
+        let info = engine.open(&p).unwrap();
+        let list: Vec<Value> = serde_json::from_str(&engine.sigs_json(info.doc_id).unwrap()).unwrap();
+        engine.close(info.doc_id);
+        let got = (list[0]["lock"] == true, list[0]["mdp"].as_i64().unwrap_or(-1));
+        println!("{} locks: {name}: {got:?}", if got == want { "PASS" } else { "FAIL" });
+        got == want
+    };
+    let by = |method: &str, params: &str| format!("/Reference[<</Type/SigRef/TransformMethod/{method}{params}>>]");
+    let fields = |params: &str| by("FieldMDP", &format!("/TransformParams<</Type/TransformParams/V/1.2{params}>>"));
+    for (name, field, sig, want) in [
+        ("nothing said", "", String::new(), (false, 0)),
+        ("a list of no fields", "", fields("/Action/Include/Fields[]"), (false, 0)),
+        ("a list of no fields, elsewhere", "", fields("/Action/Include/Fields 60 0 R"), (false, 0)),
+        ("a field", "", fields("/Action/Include/Fields[(Name)]"), (true, 0)),
+        ("a field, listed elsewhere", "", fields("/Action/Include/Fields 61 0 R"), (true, 0)),
+        ("all fields", "", fields("/Action/All"), (true, 0)),
+        ("all fields, and an empty list", "", fields("/Action/All/Fields[]"), (true, 0)),
+        ("all but none", "", fields("/Action/Exclude/Fields[]"), (true, 0)),
+        ("a list that isn't there", "", fields("/Action/Include"), (true, 0)),
+        ("a list that isn't one", "", fields("/Action/Include/Fields(Name)"), (true, 0)),
+        ("no action", "", fields("/Fields[]"), (true, 0)),
+        ("no particulars", "", by("FieldMDP", ""), (true, 0)),
+        ("the field's own lock", "/Lock<</Type/SigFieldLock/Action/All>>", String::new(), (true, 0)),
+        ("the field's own lock, of no fields", "/Lock<</Type/SigFieldLock/Action/Include/Fields[]>>", String::new(), (false, 0)),
+        ("the field's own lock, with none noted", "/Lock<</Type/SigFieldLock/Action/All>>", fields("/Action/Include/Fields[]"), (true, 0)),
+        ("certified", "", by("DocMDP", "/TransformParams<</P 1>>"), (false, 1)),
+        ("a lock that limits changes itself", "/Lock<</Type/SigFieldLock/Action/Include/Fields[]/P 1>>", String::new(), (true, 0)),
+        ("a note that limits changes itself", "", fields("/Action/Include/Fields[]/P 1"), (true, 0)),
+    ] {
+        if !limits(name, field, &sig, want) {
+            failures += 1;
+        }
+    }
     let mut check = |name: &str, f: &File, want: &[&str]| {
         let t = std::time::Instant::now();
         let got = judge(name, &f.bytes);
@@ -260,6 +307,120 @@ fn main() {
     f.bytes.truncate(at);
     f.bytes.extend(b"startxref\n7\n%%EOF\n");
     check("a damaged table", &f, warned);
+
+    // The page tree read in another way than the pages are listed.
+    let mut own = base();
+    own[2].1 = own[2].1.replace("/Resources 9 0 R", "");
+    own[1].1 = "<</Type/Pages/Kids[3 0 R 4 0 R]/Count 2/Resources 9 0 R>>".into();
+    let page = own[2].1.clone();
+    let mut f = signed("", &own);
+    f.add(&vec![(40, "<</Type/Pages/Kids[3 0 R]/Count 1/Resources<</Font<</F1 41 0 R>>>>>>".into()), (41, "<</Type/Font/Subtype/Type1/BaseFont/Symbol>>".into()), (3, page.replace("/Parent 2 0 R", "/Parent 40 0 R"))], &[], "");
+    check("a page given another parent to inherit from", &f, warned);
+    let mut kids = base();
+    kids[2].1 = kids[2].1.replace("/Type/Page", "/Type/Page/Kids[4 0 R]");
+    let page = kids[2].1.clone();
+    let mut f = signed("", &kids);
+    f.add(&vec![(3, page.replace("10 0 R 11 0 R", "11 0 R 11 0 R"))], &[], "");
+    check("new content in a page with pages under it", &f, warned);
+    let mut untyped = base();
+    untyped[1].1 = "<</Type/Pages/Kids[5 0 R 4 0 R]/Count 2>>".into();
+    untyped[2].1 = untyped[2].1.replace("/Type/Page/Parent 2 0 R", "/Parent 5 0 R");
+    untyped.push((5, "<</Type/Pages/Parent 2 0 R/Kids[3 0 R]/Count 1>>".into()));
+    let mut f = signed("", &untyped);
+    f.add(&vec![(5, "<</Type/Pages/Parent 2 0 R/Kids[3 0 R]/Count 0>>".into())], &[], "");
+    check("a branch that counts its pages otherwise", &f, warned);
+    let mut listed = base();
+    listed[1].1 = "<</Type/Pages/Kids[3 0 R 4 0 R 12 0 R]/Count 3>>".into();
+    listed[7].1 = listed[7].1.replace("/Type/XObject", "/Type/Page/Parent 2 0 R/MediaBox[0 0 9 9]");
+    let drawing = listed[7].1.replace("0 0 1 1 re f", "0 0 9 9 re f");
+    let mut f = signed("", &listed);
+    f.add(&vec![(12, drawing)], &[], "");
+    check("a drawing listed as a page changed", &f, warned);
+
+    // A font added that something other than the page's own content names.
+    let glyph = |res: &str| format!("<</Type/Font/Subtype/Type3/FontBBox[0 0 1 1]/FontMatrix[1 0 0 1 0 0]/FirstChar 97/LastChar 97/Widths[1]/Encoding<</Differences[97/a]>>/CharProcs<</a 60 0 R>>{res}>>");
+    let state = |m: &str| RES.replace("<</Font", &format!("<<{m}/Font"));
+    let nested = "BT /New 12 Tf (x) Tj ET";
+    let users: Vec<(&str, Vec<(u32, String)>)> = vec![
+        ("a drawing with resources of its own", vec![(12, form("/Resources<</Font<</F1 31 0 R>>>>", nested))]),
+        ("a drawing inside a drawing", vec![(15, form("/Resources<</XObject<</Y 60 0 R>>>>", "/Y Do")), (60, form("/Resources<<>>", nested))]),
+        ("a pattern", vec![(9, state("/Pattern<</Z 60 0 R>>")), (60, stream("/Type/Pattern/PatternType 1/PaintType 1/TilingType 1/BBox[0 0 9 9]/XStep 9/YStep 9/Resources<<>>", nested))]),
+        ("a letter drawn by its font", vec![(30, "<</F1 61 0 R>>".into()), (61, glyph("/Resources<<>>")), (60, stream("", nested))]),
+        ("a mask", vec![(9, state("/ExtGState<</Z<</SMask<</S/Luminosity/G 60 0 R>>>>>>")), (60, form("/Resources<<>>", nested))]),
+    ];
+    for (name, objects) in users {
+        let mut b = base();
+        for (n, body) in objects {
+            match b.iter_mut().find(|o| o.0 == n) {
+                Some(o) => o.1 = body,
+                None => b.push((n, body)),
+            }
+        }
+        let fonts = b.iter().find(|o| o.0 == 30).unwrap().1.clone();
+        let mut f = signed("", &b);
+        f.add(&vec![(30, fonts.replace(">>", "/Helv 31 0 R>>"))], &[], "");
+        check(&format!("a font added for a form, beside {name}"), &f, same);
+        let mut f = signed("", &b);
+        f.add(&vec![(30, fonts.replace(">>", "/New 31 0 R>>"))], &[], "");
+        check(&format!("a missing font supplied to {name}"), &f, changed);
+    }
+    check("a font added whose name begins another's", &after(30, "<</F1 31 0 R/F 31 0 R>>".into()), same);
+    let mut plain = base();
+    plain[7].1 = form("", "0 0 1 1 re f");
+    let mut f = signed("", &plain);
+    f.add(&vec![(30, "<</F1 31 0 R/Helv 31 0 R>>".into())], &[], "");
+    check("a font added for a form, beside a drawing without resources", &f, same);
+
+    // The document's own entries.
+    let root = |more: &str| base()[0].1.replace("/Type/Catalog", &format!("/Type/Catalog{more}"));
+    check("a colour profile for the whole document added", &after(1, root("/OutputIntents[<</S/GTS_PDFX/DestOutputProfile 19 0 R>>]")), changed);
+    check("bookmarks, page labels and signature data added", &after(1, root("/Outlines<<>>/PageLabels<</Nums[0<</S/r>>]>>/DSS<<>>/Extensions<<>>")), same);
+    let mut layers = base();
+    let refs: String = (1000..2500).map(|n| format!("{n} 0 R ")).collect();
+    layers[0].1 = layers[0].1.replace("[17 0 R 18 0 R]", &format!("[17 0 R 18 0 R {refs}]"));
+    layers.extend((1000..2500).map(|n| (n, format!("<</Type/OCG/Name(Layer {n})>>"))));
+    let mut f = signed("", &layers);
+    f.add(&vec![(50, "(hello)".into())], &[], "");
+    check("a drawing with 1500 layers", &f, same);
+
+    // Protection: what's in the file is the same, how it's read isn't. (No password to open it.)
+    let guard = |how: &str| {
+        format!(
+            "<</Filter/Standard/V 4/R 4/Length 128/P -4/O<{}>/U<365a3e8de5ebaf0df68d98c404f2eb0900000000000000000000000000000000>/CF<</StdCF<</CFM/V2/Length 16/AuthEvent/DocOpen>>>>/StmF/{how}/StrF/StdCF>>",
+            "11".repeat(32)
+        )
+    };
+    let trailer = format!("/Encrypt 70 0 R/ID[<{0}><{0}>]", "22".repeat(16));
+    let locked = || {
+        let mut b = base();
+        b.push((70, guard("StdCF")));
+        let mut f = File::new("");
+        f.add(&b, &[], &trailer);
+        f.sign();
+        f
+    };
+    check("protected, as signed", &locked(), &["same, nothing added"]);
+    let mut f = locked();
+    f.add(&vec![(50, "(hello)".into())], &[], &trailer);
+    check("protected, an object nothing uses", &f, same);
+    let mut f = locked();
+    f.add(&vec![(70, guard("Identity"))], &[], &trailer);
+    check("protected, read as if it weren't", &f, warned);
+    let mut f = locked();
+    f.add(&vec![(71, guard("Identity"))], &[], &trailer.replace("70 0 R", "71 0 R"));
+    check("protected, with other settings", &f, warned);
+
+    // MuPDF repairs the file when it comes to such an entry, and then takes the last copy of each object.
+    let mut f = signed("", &base());
+    let hidden = stream("", text);
+    f.bytes.extend(format!("10 0 obj\n{hidden}\nendobj\n").bytes());
+    let comment = PAGE.replace("20 0 R]", "20 0 R 40 0 R]");
+    let wrong = f.bytes.len() - 30;
+    f.add(&vec![(3, format!("<<{comment}/Contents[10 0 R 11 0 R 99 0 R]/Resources 9 0 R>>"))], &[(40, Some(wrong))], "");
+    check("a comment that sets off a repair", &f, warned);
+    let mut f = signed("", &base());
+    f.add(&vec![(3, format!("<<{comment}/Contents[10 0 R 11 0 R 99 0 R]/Resources 9 0 R>>")), (40, "<</Broken".into())], &[], "");
+    check("a comment that can't be read", &f, &["same", "changed", "unknown"]);
 
     println!("{}", if failures == 0 { "ALL PASSED".to_string() } else { format!("{failures} FAILED") });
     std::process::exit(failures);

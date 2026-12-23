@@ -2,6 +2,7 @@
 #include "ocr.h"
 #include <mupdf/fitz.h>
 #include <mupdf/pdf.h>
+#include <mupdf/ucdn.h>
 #include <stdio.h>
 #include <string.h>
 #include <math.h>
@@ -955,64 +956,79 @@ int fo_render(fo_ctx *c, fo_list *l, const float bf[4], float scale, int rotate,
 	return 0;
 }
 
+/* What words are made of, in any script. */
+static int in_word(int c)
+{
+	int g;
+	if (c == '_')
+		return 1;
+	g = ucdn_get_general_category(c);
+	return (g >= UCDN_GENERAL_CATEGORY_LL && g <= UCDN_GENERAL_CATEGORY_LU) || (g >= UCDN_GENERAL_CATEGORY_MC && g <= UCDN_GENERAL_CATEGORY_NO);
+}
+
+/* The match doesn't start or end inside a word. */
+static int whole_word(const fz_search_match *m)
+{
+	const fz_stext_char *before = NULL, *ch;
+	if (in_word(m->begin.ch->c))
+	{
+		for (ch = m->begin.line->first_char; ch && ch != m->begin.ch; ch = ch->next)
+			before = ch;
+		if (before && in_word(before->c))
+			return 0;
+	}
+	return !(m->end.ch->next && in_word(m->end.ch->c) && in_word(m->end.ch->next->c));
+}
+
+/* flags: 1 match case, 2 the needle is a pattern, 4 whole words only. */
 char *fo_text_match_json(fo_ctx *c, fo_text *t, const float b[4], const char *needle, int flags, int snippets)
 {
-	enum { MAX_HITS = 2000 };
-	fz_quad *quads = NULL;
-	int *marks = NULL;
+	enum { MAX_QUADS = 2000 };
+	fz_search *search = NULL;
 	fz_buffer *buf = NULL, *line = NULL;
 	char *s = NULL;
-	fz_var(quads);
-	fz_var(marks);
+	fz_var(search);
 	fz_var(buf);
 	fz_var(line);
 	fz_try(CTX)
 	{
-		int n, opts = FZ_SEARCH_EXACT;
+		int hits = 0, quads = 0, opts = FZ_SEARCH_EXACT;
 		if (!(flags & 1))
 			opts |= FZ_SEARCH_IGNORE_CASE | FZ_SEARCH_IGNORE_DIACRITICS;
 		if (flags & 2)
 			opts |= FZ_SEARCH_REGEXP;
-		quads = fz_malloc_array(CTX, MAX_HITS, fz_quad);
-		marks = fz_malloc_array(CTX, MAX_HITS, int);
-		n = fz_match_stext_page(CTX, (fz_stext_page *)t, needle, marks, quads, MAX_HITS, (fz_search_options)opts);
+		search = fz_new_search(CTX, needle, (fz_search_options)opts);
+		fz_feed_search(CTX, search, fz_keep_stext_page(CTX, (fz_stext_page *)t), 0);
 		buf = fz_new_buffer(CTX, 256);
 		line = fz_new_buffer(CTX, 128);
 		fz_append_byte(CTX, buf, '[');
-		for (int i = 0; i < n; i++)
+		while (quads < MAX_QUADS)
 		{
-			float q[8];
-			int first = (i == 0 || marks[i]);
-			if (first)
+			fz_search_result res = fz_search_forwards(CTX, search);
+			const fz_search_match *m;
+			if (res.reason == FZ_SEARCH_COMPLETE)
+				break;
+			if (res.reason == FZ_SEARCH_MORE_INPUT)
 			{
-				if (i > 0)
-				{
-					fz_append_byte(CTX, buf, ']');
-					if (snippets)
-					{
-						fz_append_string(CTX, buf, ",\"s\":");
-						fz_terminate_buffer(CTX, line);
-						json_str(CTX, buf, fz_string_from_buffer(CTX, line));
-					}
-					fz_append_string(CTX, buf, "},");
-				}
-				fz_append_string(CTX, buf, "{\"q\":[");
-				if (snippets)
-				{
-					fz_clear_buffer(CTX, line);
-					line_text_at(CTX, line, (fz_stext_page *)t, fz_make_point((quads[i].ul.x + quads[i].lr.x) / 2, (quads[i].ul.y + quads[i].lr.y) / 2));
-				}
+				fz_feed_search(CTX, search, NULL, res.u.seq_needed);
+				continue;
 			}
-			else
-				fz_append_byte(CTX, buf, ',');
-			put_quad(q, quads[i], b);
-			json_printf(CTX, buf, "%g,%g,%g,%g,%g,%g,%g,%g", q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7]);
-		}
-		if (n > 0)
-		{
+			m = res.u.match;
+			if (m->num_quads < 1 || ((flags & 4) && !whole_word(m)))
+				continue;
+			fz_append_string(CTX, buf, hits++ ? ",{\"q\":[" : "{\"q\":[");
+			for (int i = 0; i < m->num_quads; i++, quads++)
+			{
+				float q[8];
+				put_quad(q, m->quads[i].quad, b);
+				json_printf(CTX, buf, i ? ",%g,%g,%g,%g,%g,%g,%g,%g" : "%g,%g,%g,%g,%g,%g,%g,%g", q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7]);
+			}
 			fz_append_byte(CTX, buf, ']');
 			if (snippets)
 			{
+				fz_quad q = m->quads[0].quad;
+				fz_clear_buffer(CTX, line);
+				line_text_at(CTX, line, (fz_stext_page *)t, fz_make_point((q.ul.x + q.lr.x) / 2, (q.ul.y + q.lr.y) / 2));
 				fz_append_string(CTX, buf, ",\"s\":");
 				fz_terminate_buffer(CTX, line);
 				json_str(CTX, buf, fz_string_from_buffer(CTX, line));
@@ -1024,8 +1040,7 @@ char *fo_text_match_json(fo_ctx *c, fo_text *t, const float b[4], const char *ne
 	}
 	fz_always(CTX)
 	{
-		fz_free(CTX, quads);
-		fz_free(CTX, marks);
+		fz_drop_search(CTX, search);
 		fz_drop_buffer(CTX, buf);
 		fz_drop_buffer(CTX, line);
 	}
@@ -1536,6 +1551,41 @@ int fo_widget_toggle(fo_ctx *c, fo_page *p, int num)
 	return 1;
 }
 
+static int gone_from_document(fz_context *ctx, void *doc, void *key, int keylen, void *val)
+{
+	int num = pdf_to_num(ctx, val);
+	(void)key;
+	(void)keylen;
+	if (num > 0 && num < pdf_xref_len(ctx, doc))
+	{
+		int type = pdf_get_xref_entry_no_null(ctx, doc, num)->type;
+		if (type != 0 && type != 'f')
+			return 0;
+	}
+	pdf_drop_obj(ctx, val);
+	return 1;
+}
+
+/* MuPDF remembers the fonts, pictures and colours it added to a document, to use them again. Undo takes them out, and it
+ * went on remembering them: what was added next was set in a font, or showed a picture, that wasn't there, and was saved
+ * so. Forgets those that are gone. */
+static void forget_gone(fz_context *ctx, pdf_document *doc)
+{
+	if (doc->resources.fonts)
+		fz_hash_filter(ctx, doc->resources.fonts, doc, gone_from_document);
+	if (doc->resources.colorspaces)
+		fz_hash_filter(ctx, doc->resources.colorspaces, doc, gone_from_document);
+	if (doc->resources.images)
+		fz_hash_filter(ctx, doc->resources.images, doc, gone_from_document);
+}
+
+/* Takes back a step that failed halfway, as undo does. */
+static void abandon_step(fz_context *ctx, pdf_document *doc)
+{
+	pdf_abandon_operation(ctx, doc);
+	forget_gone(ctx, doc);
+}
+
 /* Undo (redo = 0) or redo one journal step. Returns 1 if a step was taken, 2 if
  * that step added, removed or resized pages. */
 int fo_pdf_undo(fo_ctx *c, fo_doc *d, int redo)
@@ -1557,6 +1607,7 @@ int fo_pdf_undo(fo_ctx *c, fo_doc *d, int redo)
 				pdf_redo(CTX, pdf);
 			else
 				pdf_undo(CTX, pdf);
+			forget_gone(CTX, pdf);
 			done = layout ? 2 : 1;
 		}
 	}
@@ -1814,7 +1865,7 @@ void fo_pdf_abandon_op(fo_ctx *c, fo_doc *d)
 	pdf_document *pdf = pdf_specifics(CTX, (fz_document *)d);
 	fz_try(CTX)
 		if (pdf)
-			pdf_abandon_operation(CTX, pdf);
+			abandon_step(CTX, pdf);
 	fz_catch(CTX)
 		;
 }
@@ -2282,17 +2333,109 @@ static void restore_catalog(fz_context *ctx, pdf_document *doc, pdf_obj *old, co
 		fz_rethrow(ctx);
 }
 
+/* A page of its own like `page`, at the end of the document: its comments are copies, so that one page's can be changed
+ * without the other's. (What it draws is shared: page edits put new content in, never change what's there. A form field
+ * is one field, wherever it's shown, and stays shared too.) */
+static void add_copy_of_page(fz_context *ctx, pdf_document *doc, int index)
+{
+	pdf_obj *page = pdf_lookup_page_obj(ctx, doc, index);
+	pdf_obj *annots, *copy = NULL, *ref = NULL, *own = NULL, *list = NULL, *a = NULL;
+	fz_var(copy);
+	fz_var(ref);
+	fz_var(own);
+	fz_var(list);
+	fz_var(a);
+	fz_try(ctx)
+	{
+		int n;
+		pdf_flatten_inheritable_page_items(ctx, page);
+		copy = pdf_deep_copy_obj(ctx, pdf_resolve_indirect(ctx, page));
+		/* Tags and article threads name the first one. */
+		pdf_dict_del(ctx, copy, PDF_NAME(StructParents));
+		pdf_dict_dels(ctx, copy, "B");
+		pdf_dict_del(ctx, copy, PDF_NAME(Parent));
+		annots = pdf_dict_get(ctx, page, PDF_NAME(Annots));
+		n = pdf_array_len(ctx, annots);
+		ref = pdf_add_object(ctx, doc, copy);
+		if (n > 0)
+		{
+			static const char *const to[] = { "Popup", "IRT", "Parent" };
+			own = pdf_new_dict(ctx, doc, n);
+			list = pdf_new_array(ctx, doc, n);
+			for (int i = 0; i < n; i++)
+			{
+				pdf_obj *old = pdf_array_get(ctx, annots, i);
+				char key[16];
+				if (!pdf_is_dict(ctx, old) || pdf_name_eq(ctx, pdf_dict_get(ctx, old, PDF_NAME(Subtype)), PDF_NAME(Widget)))
+				{
+					pdf_array_push(ctx, list, old);
+					continue;
+				}
+				a = pdf_deep_copy_obj(ctx, pdf_resolve_indirect(ctx, old));
+				pdf_dict_del(ctx, a, PDF_NAME(StructParent));
+				pdf_dict_put(ctx, a, PDF_NAME(P), ref);
+				{
+					pdf_obj *r = pdf_add_object(ctx, doc, a);
+					fz_try(ctx)
+					{
+						pdf_array_push(ctx, list, r);
+						snprintf(key, sizeof key, "%d", pdf_to_num(ctx, old));
+						if (pdf_is_indirect(ctx, old))
+							pdf_dict_puts(ctx, own, key, r);
+					}
+					fz_always(ctx)
+						pdf_drop_obj(ctx, r);
+					fz_catch(ctx)
+						fz_rethrow(ctx);
+				}
+				pdf_drop_obj(ctx, a);
+				a = NULL;
+			}
+			/* A note's window, a reply's comment: the copies' own. */
+			for (int i = 0; i < n; i++)
+			{
+				pdf_obj *x = pdf_array_get(ctx, list, i);
+				if (!pdf_is_dict(ctx, x) || pdf_name_eq(ctx, pdf_dict_get(ctx, x, PDF_NAME(Subtype)), PDF_NAME(Widget)))
+					continue;
+				for (size_t k = 0; k < sizeof to / sizeof *to; k++)
+				{
+					char key[16];
+					pdf_obj *there;
+					snprintf(key, sizeof key, "%d", pdf_to_num(ctx, pdf_dict_gets(ctx, x, to[k])));
+					there = pdf_dict_gets(ctx, own, key);
+					if (there)
+						pdf_dict_puts(ctx, x, to[k], there);
+				}
+			}
+			pdf_dict_put(ctx, ref, PDF_NAME(Annots), list);
+		}
+		pdf_insert_page(ctx, doc, INT_MAX, ref);
+	}
+	fz_always(ctx)
+	{
+		pdf_drop_obj(ctx, a);
+		pdf_drop_obj(ctx, list);
+		pdf_drop_obj(ctx, own);
+		pdf_drop_obj(ctx, ref);
+		pdf_drop_obj(ctx, copy);
+	}
+	fz_catch(ctx)
+		fz_rethrow(ctx);
+}
+
 int fo_pdf_apply_page_edits(fo_ctx *c, fo_doc *d, const int *rot, int npages, const int *order, int count, int file_pages)
 {
 	pdf_document *pdf = pdf_specifics(CTX, (fz_document *)d);
 	int identity = 1;
 	pdf_obj *old = NULL;
 	page_label *labels = NULL;
+	int *from = NULL;
 	if (!pdf)
 	{
 		snprintf(c->err, sizeof c->err, "not a PDF");
 		return -1;
 	}
+	fz_var(from);
 	fz_var(old);
 	fz_var(labels);
 	/* With the undo journal on, every change must be inside an operation. The
@@ -2328,7 +2471,20 @@ int fo_pdf_apply_page_edits(fo_ctx *c, fo_doc *d, const int *rot, int npages, co
 			old = pdf_copy_dict(CTX, root);
 			if (pdf_dict_get(CTX, old, PDF_NAME(PageLabels)))
 				labels = read_labels(CTX, pdf, pdf_dict_get(CTX, old, PDF_NAME(PageLabels)), n);
-			pdf_rearrange_pages(CTX, pdf, count, order, PDF_CLEAN_STRUCTURE_KEEP);
+			/* A page taken more than once: from the second time on, a page of its own. */
+			from = fz_calloc(CTX, fz_maxi(count, 1) + n, sizeof *from);
+			for (int i = 0, added = 0; i < count; i++)
+			{
+				int *seen = from + count;
+				from[i] = order[i];
+				if (seen[order[i]])
+				{
+					add_copy_of_page(CTX, pdf, order[i]);
+					from[i] = n + added++;
+				}
+				seen[order[i]] = 1;
+			}
+			pdf_rearrange_pages(CTX, pdf, count, from, PDF_CLEAN_STRUCTURE_KEEP);
 			restore_catalog(CTX, pdf, old, labels, file_pages, order, count);
 		}
 	}
@@ -2337,6 +2493,7 @@ int fo_pdf_apply_page_edits(fo_ctx *c, fo_doc *d, const int *rot, int npages, co
 		pdf_end_operation(CTX, pdf);
 		pdf_drop_obj(CTX, old);
 		fz_free(CTX, labels);
+		fz_free(CTX, from);
 	}
 	fz_catch(CTX)
 	{
@@ -2427,11 +2584,12 @@ int fo_pdf_save(fo_ctx *c, fo_doc *d, const char *path, int incremental)
 
 int fo_convert_to_pdf(fo_ctx *c, fo_doc *d, const char *path, const int *order, int count, const int *rot)
 {
-	return fo_write_document(c, d, path, "pdf", "", order, count, rot);
+	return fo_write_document(c, d, path, "pdf", "", order, count, rot, NULL);
 }
 
-/* Writes the pages (in `order`, turned by `rot`) with one of MuPDF's document writers: "pdf", "docx", "txt"... */
-int fo_write_document(fo_ctx *c, fo_doc *d, const char *path, const char *format, const char *options, const int *order, int count, const int *rot)
+/* Writes the pages (in `order`, turned by `rot`) with one of MuPDF's document writers: "pdf", "docx", "txt"...
+ * Fails with "stopped" at the next page once `stop` (may be NULL) is set. */
+int fo_write_document(fo_ctx *c, fo_doc *d, const char *path, const char *format, const char *options, const int *order, int count, const int *rot, const volatile unsigned char *stop)
 {
 	fz_document_writer *w = NULL;
 	fz_page *page = NULL;
@@ -2453,6 +2611,8 @@ int fo_write_document(fo_ctx *c, fo_doc *d, const char *path, const char *format
 			fz_rect b, box;
 			fz_matrix m;
 			fz_device *dev;
+			if (stop && *stop)
+				fz_throw(CTX, FZ_ERROR_GENERIC, "stopped");
 			page = fz_load_page(CTX, (fz_document *)d, order[k]);
 			b = fz_bound_page(CTX, page);
 			m = page_matrix(b, 1, rot ? rot[order[k]] : 0);
@@ -4050,12 +4210,19 @@ static void st_fill_text(fz_context *ctx, fz_device *dev, const fz_text *text, f
 	}
 }
 
-/* Lays out a story onto dev with shaped text marked (see above), `opacity` opaque. dev stays open. */
-static void draw_story_text(fz_context *ctx, fz_story *story, fz_device *dev, fz_matrix ctm, float opacity)
+/* Lays out a story onto dev with shaped text marked (see above), `opacity` opaque. dev stays open. `whole`: a word
+ * wider than the story's box is drawn past its edge (MuPDF clips the story to its box, which hid the rest of it). */
+static void draw_story_text(fz_context *ctx, fz_story *story, fz_device *dev, fz_matrix ctm, float opacity, int whole)
 {
 	fz_device *sd = fz_new_passthrough_device_of_size(ctx, dev, sizeof(st_device));
 	((st_device *)sd)->opacity = opacity;
 	sd->fill_text = st_fill_text;
+	if (whole)
+	{
+		/* (The box's is the only clip there is: text alone sets none.) */
+		sd->clip_path = NULL;
+		sd->pop_clip = NULL;
+	}
 	fz_try(ctx)
 	{
 		fz_draw_story(ctx, story, sd, ctm);
@@ -4088,7 +4255,7 @@ int fo_stamp_text(fo_ctx *c, fo_stamp *st, const char *html, const char *css, fl
 		fz_place_story(CTX, story, fz_make_rect(0, 0, width, 100000), &filled);
 		hgt = filled.y1 - filled.y0;
 		ctm = fz_concat(fz_translate(0, -hgt * valign / 2.0f), to_matrix(m));
-		draw_story_text(CTX, story, st->dev, ctm, opacity);
+		draw_story_text(CTX, story, st->dev, ctm, opacity, 0);
 	}
 	fz_always(CTX)
 	{
@@ -4866,6 +5033,32 @@ static int first_origin(fz_context *ctx, fz_display_list *list, fz_point *at)
 	return found;
 }
 
+/* How far text set at `x` in a box `width` wide has to move sideways to stay on the page (`page_w` wide), when a word
+ * wider than its box sticks out of it. 0 when none does: text that wraps stays where the paragraph was. */
+static float keep_on_page(fz_context *ctx, fz_display_list *list, float x, float width, float page_w)
+{
+	fz_rect b = fz_empty_rect;
+	fz_device *dev = fz_new_bbox_device(ctx, &b);
+	fz_try(ctx)
+	{
+		fz_run_display_list(ctx, list, dev, fz_identity, fz_infinite_rect, NULL);
+		fz_close_device(ctx, dev);
+	}
+	fz_always(ctx)
+		fz_drop_device(ctx, dev);
+	fz_catch(ctx)
+		fz_rethrow(ctx);
+	if (fz_is_empty_rect(b) || (b.x0 >= -1 && b.x1 <= width + 1))
+		return 0;
+	if (b.x1 - b.x0 > page_w)
+		fz_throw(ctx, FZ_ERROR_ARGUMENT, "a word in it is wider than the page");
+	if (x + b.x0 < 0)
+		return -(x + b.x0);
+	if (x + b.x1 > page_w)
+		return page_w - (x + b.x1);
+	return 0;
+}
+
 int fo_edit_text(fo_ctx *c, fo_page *p, const float *lines, int nlines, const float probe[2], const char *html, const char *css,
 	float x, float baseline, float width)
 {
@@ -4899,7 +5092,7 @@ int fo_edit_text(fo_ctx *c, fo_page *p, const float *lines, int nlines, const fl
 	fz_var(began);
 	fz_try(CTX)
 	{
-		fz_rect filled;
+		fz_rect filled, sheet;
 		fz_point at;
 		float best = 1e12f;
 		size_t cl;
@@ -4966,14 +5159,17 @@ int fo_edit_text(fo_ctx *c, fo_page *p, const float *lines, int nlines, const fl
 		hbuf = fz_new_buffer_from_copied_data(CTX, (const unsigned char *)html, strlen(html));
 		story = new_story(CTX, hbuf, fullcss, arch);
 		fz_place_story(CTX, story, fz_make_rect(0, 0, width, 100000), &filled);
-		list = fz_new_display_list(CTX, fz_make_rect(0, 0, width, filled.y1));
+		sheet = fz_bound_page(CTX, (fz_page *)p);
+		/* (Room on both sides: a long word sticks out on the left when it's set to the right.) */
+		list = fz_new_display_list(CTX, fz_make_rect(-10000, 0, width + 10000, filled.y1));
 		dev = fz_new_list_device(CTX, list);
-		draw_story_text(CTX, story, dev, fz_identity, 1);
+		draw_story_text(CTX, story, dev, fz_identity, 1, 1);
 		fz_close_device(CTX, dev);
 		fz_drop_device(CTX, dev);
 		dev = NULL;
 		if (!first_origin(CTX, list, &at))
 			at = fz_make_point(0, 0);
+		x += keep_on_page(CTX, list, x, width, sheet.x1 - sheet.x0);
 
 		pdf_begin_operation(CTX, page->doc, "Edit text");
 		began = 1;
@@ -5008,7 +5204,7 @@ int fo_edit_text(fo_ctx *c, fo_page *p, const float *lines, int nlines, const fl
 	fz_catch(CTX)
 	{
 		if (began)
-			pdf_abandon_operation(CTX, page->doc);
+			abandon_step(CTX, page->doc);
 		FAIL();
 		return -1;
 	}
@@ -5255,7 +5451,7 @@ int fo_pdf_picture_edit(fo_ctx *c, fo_page *p, const float target[4], int action
 	fz_catch(CTX)
 	{
 		if (began)
-			pdf_abandon_operation(CTX, page->doc);
+			abandon_step(CTX, page->doc);
 		FAIL();
 		return -1;
 	}
@@ -5464,7 +5660,7 @@ int fo_pdf_redact_apply(fo_ctx *c, fo_page *p, int cover, const float rgb[3], co
 				fz_append_string(CTX, html, "</p>");
 				story = new_story(CTX, html, css, NULL);
 				fz_place_story(CTX, story, fz_make_rect(0, 0, w, 1000), &filled);
-				draw_story_text(CTX, story, dev, fz_translate(r.x0 - b.x0, r.y0 - b.y0 + (h - (filled.y1 - filled.y0)) / 2), 1);
+				draw_story_text(CTX, story, dev, fz_translate(r.x0 - b.x0, r.y0 - b.y0 + (h - (filled.y1 - filled.y0)) / 2), 1, 0);
 				fz_drop_story(CTX, story);
 				story = NULL;
 				fz_drop_buffer(CTX, html);
@@ -6695,7 +6891,7 @@ int fo_pdf_attachment_add(fo_ctx *c, fo_doc *d, const char *name, const char *mi
 	fz_catch(CTX)
 	{
 		if (began)
-			pdf_abandon_operation(CTX, pdf);
+			abandon_step(CTX, pdf);
 		FAIL();
 		return -1;
 	}
@@ -6784,7 +6980,7 @@ int fo_pdf_attachment_remove(fo_ctx *c, fo_doc *d, int idx)
 	fz_catch(CTX)
 	{
 		if (began)
-			pdf_abandon_operation(CTX, pdf);
+			abandon_step(CTX, pdf);
 		FAIL();
 		return -1;
 	}
@@ -7591,35 +7787,167 @@ static void put_quad(float *out, fz_quad q, const float b[4])
 	out[6] = q.lr.x - b[0]; out[7] = q.lr.y - b[1];
 }
 
-int fo_text_highlight(fo_ctx *c, fo_text *t, const float b[4], float ax, float ay, float bx, float by, float *out, int max)
-{
-	fz_quad *quads = NULL;
-	int n = 0;
-	fz_var(quads);
-	fz_try(CTX)
-	{
-		quads = fz_malloc_array(CTX, max, fz_quad);
-		n = fz_highlight_selection(CTX, (fz_stext_page *)t, fz_make_point(ax + b[0], ay + b[1]), fz_make_point(bx + b[0], by + b[1]), quads, max);
-		for (int i = 0; i < n; i++)
-			put_quad(out + i * 8, quads[i], b);
-	}
-	fz_always(CTX)
-		fz_free(CTX, quads);
-	fz_catch(CTX)
-	{
-		FAIL();
-		return -1;
-	}
-	return n;
-}
-
 /*
  * Character ranges. Positions in a page's text count characters the way MuPDF's selection does
  * (text blocks, their lines, their characters, in order), and a range is [from, to). Word,
  * paragraph and page selections are found as ranges and drawn and copied as ranges, never
  * turned back into points: MuPDF finds the character at a point with its nearest line, which
  * takes a point a little off a line's middle as that line's start (or end).
+ *
+ * A drag's two ends are found here too (place_at), not by MuPDF: it goes by height alone, so a press between two
+ * lines, or on the top of a letter, was taken as being in whatever line of another column had its middle nearest,
+ * and everything between that and the end of the drag was selected.
  */
+
+/* Where a line is, along it (u) and across it (v, growing downwards for level text), and where a point is to that. */
+typedef struct
+{
+	fz_point u, v;
+	float u0, u1, v0, v1;
+	float du, dv;	/* how far outside the point is (0: within) */
+	float pu, pv;
+} line_place;
+
+static float along(fz_point dir, fz_point p)
+{
+	return dir.x * p.x + dir.y * p.y;
+}
+
+static line_place place_line(fz_stext_line *line, fz_point p)
+{
+	line_place r;
+	fz_stext_char *ch;
+	r.u = line->dir;
+	r.v = fz_make_point(-line->dir.y, line->dir.x);
+	r.u0 = r.v0 = 1e30f;
+	r.u1 = r.v1 = -1e30f;
+	for (ch = line->first_char; ch; ch = ch->next)
+	{
+		fz_point at[4] = { ch->quad.ul, ch->quad.ur, ch->quad.ll, ch->quad.lr };
+		for (int i = 0; i < 4; i++)
+		{
+			float u = along(r.u, at[i]), v = along(r.v, at[i]);
+			r.u0 = fz_min(r.u0, u);
+			r.u1 = fz_max(r.u1, u);
+			r.v0 = fz_min(r.v0, v);
+			r.v1 = fz_max(r.v1, v);
+		}
+	}
+	r.pu = along(r.u, p);
+	r.pv = along(r.v, p);
+	r.du = r.pu < r.u0 ? r.u0 - r.pu : r.pu > r.u1 ? r.pu - r.u1 : 0;
+	r.dv = r.pv < r.v0 ? r.v0 - r.pv : r.pv > r.v1 ? r.pv - r.v1 : 0;
+	return r;
+}
+
+/* Nothing but spaces: nothing to press on or to show as selected. (Recognized text saved by versions up to 0.9.19
+ * has some as large as the photos and frames they were read from.) */
+static int blank_line(fz_stext_line *line)
+{
+	fz_stext_char *ch;
+	for (ch = line->first_char; ch; ch = ch->next)
+		if (!fz_is_unicode_whitespace(ch->c))
+			return 0;
+	return 1;
+}
+
+static float outside(float p, float a, float b)
+{
+	return p < a ? a - p : p > b ? p - b : 0;
+}
+
+/*
+ * The line a point is on, or nearest to it, and where the page's characters are at its start. A line at the point's
+ * height goes before the nearest when it's in the same column (it lies over or under it), so a drag that runs on past
+ * the end of a short line stays in that line. (By lines only: a block can hold the end of one column and the start of
+ * the next, and covers everything between them.)
+ */
+static fz_stext_line *nearest_line(fz_stext_page *page, fz_point p, int *start, line_place *where)
+{
+	fz_stext_line *best = NULL;
+	line_place near_ = { 0 };
+	for (int pass = 0; pass < 2; pass++)
+	{
+		float best_d = 1e30f, best_off = 1e30f;
+		int idx = 0;
+		for (fz_stext_block *block = page->first_block; block; block = block->next)
+		{
+			if (block->type != FZ_STEXT_BLOCK_TEXT)
+				continue;
+			for (fz_stext_line *line = block->u.t.first_line; line; line = line->next)
+			{
+				line_place r = place_line(line, p);
+				/* Of two it's on (their boxes can overlap), the one whose middle is nearer. */
+				float d = pass ? r.du : r.du * r.du + r.dv * r.dv;
+				float off = fabsf(r.pv - (r.v0 + r.v1) / 2);
+				int same_column = r.dv == 0 && along(r.u, near_.u) > 0.99f && r.u0 < near_.u1 && r.u1 > near_.u0;
+				if ((!pass || same_column) && (d < best_d || (d == best_d && off < best_off)) && !blank_line(line))
+				{
+					best = line;
+					best_d = d;
+					best_off = off;
+					*where = r;
+					*start = idx;
+				}
+				for (fz_stext_char *ch = line->first_char; ch; ch = ch->next)
+					idx++;
+			}
+		}
+		if (!best || where->dv == 0)
+			break;
+		near_ = *where;
+	}
+	return best;
+}
+
+/* The place between two characters nearest a point (0: before the page's first), or -1 without text. */
+static int place_at(fz_stext_page *page, fz_point p)
+{
+	int idx = 0, at;
+	line_place r;
+	float best = 1e30f;
+	fz_stext_char *ch;
+	fz_stext_line *line = nearest_line(page, p, &idx, &r);
+	if (!line)
+		return -1;
+	at = idx;
+	/* Well above or under it, where there's no line: all of it is meant. */
+	if (r.dv > r.v1 - r.v0 && r.pv < r.v0)
+		return idx;
+	for (ch = line->first_char; ch; ch = ch->next, idx++)
+	{
+		int rtl = ch->bidi & 1;
+		float before = fabsf(along(r.u, rtl ? ch->quad.lr : ch->quad.ll) - r.pu);
+		float after = fabsf(along(r.u, rtl ? ch->quad.ll : ch->quad.lr) - r.pu);
+		if (before < best)
+		{
+			best = before;
+			at = idx;
+		}
+		if (after < best)
+		{
+			best = after;
+			at = idx + 1;
+		}
+	}
+	return r.dv > r.v1 - r.v0 ? idx : at;
+}
+
+/* The characters a drag from one point to another takes: [from, to). 0 if none. */
+static int drag_range(fz_stext_page *page, const float b[4], float ax, float ay, float bx, float by, int *from, int *to)
+{
+	int x = place_at(page, fz_make_point(ax + b[0], ay + b[1]));
+	int y = place_at(page, fz_make_point(bx + b[0], by + b[1]));
+	*from = fz_mini(x, y);
+	*to = fz_maxi(x, y);
+	return x >= 0 && y >= 0 && x != y;
+}
+
+int fo_text_highlight(fo_ctx *c, fo_text *t, const float b[4], float ax, float ay, float bx, float by, float *out, int max)
+{
+	int from, to;
+	return drag_range((fz_stext_page *)t, b, ax, ay, bx, by, &from, &to) ? fo_text_range_quads(c, t, b, from, to, out, max) : 0;
+}
 
 /* A character that ends a word (spaces, and punctuation around words; hyphens and apostrophes stay in). */
 static int select_break(int ch)
@@ -7652,12 +7980,13 @@ int fo_text_snap_range(fo_ctx *c, fo_text *t, const float b[4], float x, float y
 		block0 = idx;
 		for (line = block->u.t.first_line; line; line = line->next)
 		{
+			int blank = blank_line(line);
 			line0 = idx;
 			for (ch = line->first_char; ch; ch = ch->next, idx++)
 			{
 				fz_rect r;
 				float dx, dy, d;
-				if (mode == 5)
+				if (mode == 5 || blank)
 					continue;
 				r = fz_rect_from_quad(ch->quad);
 				dx = p.x < r.x0 ? r.x0 - p.x : p.x > r.x1 ? p.x - r.x1 : 0;
@@ -7742,7 +8071,7 @@ int fo_text_range_quads(fo_ctx *c, fo_text *t, const float b[4], int from, int t
 						first = ch;
 					last = ch;
 				}
-			if (first && n < max)
+			if (first && n < max && !blank_line(line))
 			{
 				fz_quad q;
 				q.ul = first->quad.ul;
@@ -7757,8 +8086,8 @@ int fo_text_range_quads(fo_ctx *c, fo_text *t, const float b[4], int from, int t
 	return n;
 }
 
-/* The text of [from, to), each line ended by a line break, as MuPDF copies a selection. */
-char *fo_text_range_copy(fo_ctx *c, fo_text *t, int from, int to)
+/* The text of [from, to), each line ended by `eol`, as MuPDF copies a selection. */
+static char *copy_range(fo_ctx *c, fo_text *t, int from, int to, const char *eol)
 {
 	fz_buffer *buf = NULL;
 	unsigned char *s = NULL;
@@ -7785,7 +8114,7 @@ char *fo_text_range_copy(fo_ctx *c, fo_text *t, int from, int to)
 					}
 				/* MuPDF ends every line it took characters from, except the one the range stops in or at the end of. */
 				if (any && idx < to)
-					fz_append_byte(CTX, buf, '\n');
+					fz_append_string(CTX, buf, eol);
 			}
 		}
 		fz_terminate_buffer(CTX, buf);
@@ -7801,34 +8130,78 @@ char *fo_text_range_copy(fo_ctx *c, fo_text *t, int from, int to)
 	return (char *)s;
 }
 
+char *fo_text_range_copy(fo_ctx *c, fo_text *t, int from, int to)
+{
+	return copy_range(c, t, from, to, "\n");
+}
+
+/* Whole words (mode 1) or lines (2) from one point to another: one quad, from the first one's start to the last
+ * one's end. */
 int fo_text_snap(fo_ctx *c, fo_text *t, const float b[4], float ax, float ay, float bx, float by, int mode, float *out)
 {
-	fz_try(CTX)
+	fz_stext_page *page = (fz_stext_page *)t;
+	fz_stext_char *ends[2][2] = { { NULL, NULL }, { NULL, NULL } };
+	int at[2] = { 0, 0 }, lo;
+	fz_quad q;
+	(void)c;
+	for (int i = 0; i < 2; i++)
 	{
-		fz_point a = fz_make_point(ax + b[0], ay + b[1]);
-		fz_point e = fz_make_point(bx + b[0], by + b[1]);
-		fz_quad q = fz_snap_selection(CTX, (fz_stext_page *)t, &a, &e, mode);
-		put_quad(out, q, b);
+		int idx = 0, n;
+		line_place r;
+		float best = 1e30f;
+		fz_stext_char *ch, *on = NULL;
+		fz_stext_line *line = nearest_line(page, fz_make_point((i ? bx : ax) + b[0], (i ? by : ay) + b[1]), &idx, &r);
+		if (!line)
+			return 0;
+		/* The character under the point, not the gap nearest it: that can be the next word's side. */
+		for (ch = line->first_char, n = idx; ch; ch = ch->next, n++)
+		{
+			float u0 = along(r.u, ch->quad.ll), u1 = along(r.u, ch->quad.lr);
+			float d = outside(r.pu, fz_min(u0, u1), fz_max(u0, u1));
+			if (d < best)
+			{
+				best = d;
+				on = ch;
+				at[i] = n;
+			}
+		}
+		ends[i][0] = line->first_char;
+		ends[i][1] = line->last_char;
+		if (mode == 1)
+		{
+			int past = 0;
+			for (ch = line->first_char; ch; ch = ch->next)
+			{
+				past |= ch == on;
+				/* (A space itself goes with the word before it, as double clicks do.) */
+				if (ch != on && ch->c == ' ' && !past && ch->next)
+					ends[i][0] = ch->next;
+				if (past && ch->next && ch->next->c == ' ')
+				{
+					ends[i][1] = ch;
+					break;
+				}
+				if (ch == on && ch->c == ' ')
+				{
+					ends[i][1] = ch;
+					break;
+				}
+			}
+		}
 	}
-	fz_catch(CTX)
-	{
-		FAIL();
-		return -1;
-	}
+	lo = at[1] < at[0];
+	q.ul = ends[lo][0]->quad.ul;
+	q.ll = ends[lo][0]->quad.ll;
+	q.ur = ends[!lo][1]->quad.ur;
+	q.lr = ends[!lo][1]->quad.lr;
+	put_quad(out, q, b);
 	return 1;
 }
 
 char *fo_text_copy(fo_ctx *c, fo_text *t, const float b[4], float ax, float ay, float bx, float by)
 {
-	char *s = NULL;
-	fz_try(CTX)
-		s = fz_copy_selection(CTX, (fz_stext_page *)t, fz_make_point(ax + b[0], ay + b[1]), fz_make_point(bx + b[0], by + b[1]), 1);
-	fz_catch(CTX)
-	{
-		FAIL();
-		return NULL;
-	}
-	return s;
+	int from, to;
+	return drag_range((fz_stext_page *)t, b, ax, ay, bx, by, &from, &to) ? copy_range(c, t, from, to, "\r\n") : NULL;
 }
 
 char *fo_text_all(fo_ctx *c, fo_text *t)
@@ -7995,8 +8368,14 @@ static int signer_digest(fz_context *ctx, pdf_pkcs7_signer *s_, fz_stream *in, u
 	fz_try(ctx)
 	{
 		unsigned char *data;
-		size_t dlen;
-		buf = fz_read_all(ctx, in, 1 << 20);
+		size_t dlen, got;
+		/* (fz_read_all takes anything over some 200 MB for packed data gone wrong. This is the file itself.) */
+		buf = fz_new_buffer(ctx, 1 << 20);
+		while ((got = fz_available(ctx, in, 1 << 16)) > 0)
+		{
+			fz_append_data(ctx, buf, in->rp, got);
+			in->rp += got;
+		}
 		dlen = fz_buffer_storage(ctx, buf, &data);
 		n = s->cb(s->user, data, dlen, digest, len);
 	}
@@ -8117,7 +8496,7 @@ int fo_sign_page(fo_ctx *c, fo_page *p, int num, const float r[4], fo_sign_cb cb
 	fz_catch(CTX)
 	{
 		FAIL();
-		pdf_abandon_operation(CTX, page->doc);
+		abandon_step(CTX, page->doc);
 		return -1;
 	}
 	return 0;
@@ -8285,15 +8664,27 @@ static void check_byte_range(fz_context *ctx, pdf_document *pdf, pdf_obj *field,
 		fz_rethrow(ctx);
 }
 
+/* Whether a lock (a field's /Lock, or a FieldMDP's particulars) locks anything. Only a list of fields to lock with
+ * nothing on it doesn't: MuPDF notes one in every signature it makes. Whatever else it says counts as a lock, and so
+ * does what can't be made out. (/P: it limits changes to the document as well.) */
+static int locks_fields(fz_context *ctx, pdf_obj *how)
+{
+	pdf_obj *fields = pdf_dict_get(ctx, how, PDF_NAME(Fields));
+	return !pdf_name_eq(ctx, pdf_dict_get(ctx, how, PDF_NAME(Action)), PDF_NAME(Include))
+		|| !pdf_is_array(ctx, fields) || pdf_array_len(ctx, fields) > 0
+		|| pdf_dict_get(ctx, how, PDF_NAME(P)) != NULL;
+}
+
 /* What a signature says may be changed after it. *mdp: its DocMDP level when it certifies the document (1 nothing,
  * 2 filling in forms and signing, 3 comments too), else 0. *lock: it locks form fields (FieldMDP, or the field's
  * /Lock). With neither, the signature allows later changes (they're added after it and it stays valid). */
 static void sig_limits(fz_context *ctx, pdf_obj *field, pdf_obj *v, int *mdp, int *lock)
 {
 	pdf_obj *refs = pdf_dict_get(ctx, v, PDF_NAME(Reference));
+	pdf_obj *own = pdf_dict_get(ctx, field, PDF_NAME(Lock));
 	int i, n = pdf_array_len(ctx, refs);
 	*mdp = 0;
-	*lock = pdf_is_dict(ctx, pdf_dict_get(ctx, field, PDF_NAME(Lock)));
+	*lock = pdf_is_dict(ctx, own) && locks_fields(ctx, own);
 	for (i = 0; i < n; i++)
 	{
 		pdf_obj *r = pdf_array_get(ctx, refs, i);
@@ -8304,7 +8695,7 @@ static void sig_limits(fz_context *ctx, pdf_obj *field, pdf_obj *v, int *mdp, in
 			int level = p ? pdf_to_int(ctx, p) : 2;
 			*mdp = level >= 1 && level <= 3 ? level : 2;
 		}
-		else if (pdf_name_eq(ctx, method, PDF_NAME(FieldMDP)))
+		else if (pdf_name_eq(ctx, method, PDF_NAME(FieldMDP)) && locks_fields(ctx, pdf_dict_get(ctx, r, PDF_NAME(TransformParams))))
 			*lock = 1;
 	}
 }
@@ -8315,9 +8706,13 @@ static void sig_limits(fz_context *ctx, pdf_obj *field, pdf_obj *v, int *mdp, in
  *
  * The file as it was signed (its first bytes, up to the signature's end) and the whole file as it is now are each opened
  * as a document of their own, and what their pages draw with is compared, object by object. Nothing is concluded from
- * what an update lists or where it lies in the file: a file can be made to say anything there. An answer of "same" means
- * everything was read in both and found equal; whatever can't be read or followed is SIG_UNKNOWN, never "same".
- * Comments and form fields (/Annots) are left out: those may be added to a signed document. */
+ * what an update lists or where it lies in the file: a file can be made to say anything there.
+ *
+ * What may differ is listed; everything else counts. That's: comments and form fields (a page's /Annots, the document's
+ * /AcroForm), the entries nothing is drawn with (catalog_may_change, page_not_drawn, res_not_drawn), and fonts added to
+ * a page's list that nothing on it names. An answer of "same" means the rest was read in both and found equal, in a file
+ * that can only be read one way: with a page tree that's as it should be (see shown_walk), the same protection, and
+ * nothing in it that sets off a repair. Whatever can't be read, followed or relied on is SIG_UNKNOWN, never "same". */
 
 enum { SIG_SAME, SIG_CHANGED, SIG_UNKNOWN };
 
@@ -8411,14 +8806,25 @@ static void drop_doc_part(fz_context *ctx, pdf_document *doc, pdf_document *part
 typedef struct
 {
 	pdf_obj *obj, *res, *media, *crop, *rotate;
+	int num, up; /* its object, and the branch that lists it */
 } shown_page;
+
+typedef struct
+{
+	pdf_obj *obj;
+	int num, up;
+	int leaves; /* pages under it */
+} shown_branch;
 
 typedef struct
 {
 	int n, cap;
 	shown_page *v;
-	unsigned char *mark; /* per object: part of the page tree (1), or a page (2) */
+	shown_branch *branch;
+	int branches, branch_cap;
+	unsigned char *mark; /* per object: part of the page tree */
 	int marks;
+	int odd; /* the tree isn't as it should be: another way to read it could find other pages */
 } shown_pages;
 
 static void push_shown(fz_context *ctx, shown_page **v, int *n, int *cap, shown_page p)
@@ -8435,10 +8841,15 @@ static void push_shown(fz_context *ctx, shown_page **v, int *n, int *cap, shown_
 static void drop_shown(fz_context *ctx, shown_pages *s)
 {
 	fz_free(ctx, s->v);
+	fz_free(ctx, s->branch);
 	fz_free(ctx, s->mark);
 }
 
-/* All the pages of `doc`, in order: every one its tree lists, whatever /Count says. */
+/* All the pages of `doc`, in order: every one its tree lists.
+ *
+ * MuPDF reads the tree in more than one way: by /Type, by /Kids, by the /Count of a branch, and up through /Parent for
+ * what a page inherits. They agree when each branch is a /Pages with /Kids and the right /Count, each page a /Page
+ * without /Kids, and each /Parent the branch that lists it. A tree that isn't so is marked `odd`. */
 static void shown_walk(fz_context *ctx, pdf_document *doc, shown_pages *out)
 {
 	shown_page *todo = NULL, top = { 0 };
@@ -8451,12 +8862,18 @@ static void shown_walk(fz_context *ctx, pdf_document *doc, shown_pages *out)
 		out->marks = pdf_xref_len(ctx, doc);
 		out->mark = fz_calloc(ctx, out->marks + 1, 1);
 		top.obj = pdf_dict_getp(ctx, pdf_trailer(ctx, doc), "Root/Pages");
+		top.up = -1;
 		push_shown(ctx, &todo, &n, &cap, top);
 		while (n > 0)
 		{
 			shown_page p = todo[--n];
 			pdf_obj *o, *kids = pdf_dict_get(ctx, p.obj, PDF_NAME(Kids));
-			int num = pdf_to_num(ctx, p.obj);
+			pdf_obj *type = pdf_dict_get(ctx, p.obj, PDF_NAME(Type)), *parent = pdf_dict_get(ctx, p.obj, PDF_NAME(Parent));
+			p.num = pdf_to_num(ctx, p.obj);
+			if (p.num <= 0 || p.num >= out->marks || pdf_is_stream(ctx, p.obj))
+				out->odd = 1;
+			if (p.up < 0 ? parent != NULL : (!pdf_is_indirect(ctx, parent) || pdf_to_num(ctx, parent) != out->branch[p.up].num))
+				out->odd = 1;
 			if ((o = pdf_dict_get(ctx, p.obj, PDF_NAME(Resources))) != NULL)
 				p.res = o;
 			if ((o = pdf_dict_get(ctx, p.obj, PDF_NAME(MediaBox))) != NULL)
@@ -8467,11 +8884,25 @@ static void shown_walk(fz_context *ctx, pdf_document *doc, shown_pages *out)
 				p.rotate = o;
 			if (pdf_is_array(ctx, kids))
 			{
+				shown_branch b = { 0 };
+				if (!pdf_name_eq(ctx, type, PDF_NAME(Pages)))
+					out->odd = 1;
 				/* A branch reached twice (so also one inside itself) isn't a tree. */
-				if (num > 0 && num < out->marks && out->mark[num])
+				if (p.num > 0 && p.num < out->marks && out->mark[p.num])
 					fz_throw(ctx, FZ_ERROR_FORMAT, "page tree that isn't a tree");
-				if (num > 0 && num < out->marks)
-					out->mark[num] = 1;
+				if (p.num > 0 && p.num < out->marks)
+					out->mark[p.num] = 1;
+				if (out->branches == out->branch_cap)
+				{
+					int more = out->branch_cap ? out->branch_cap * 2 : 64;
+					out->branch = fz_realloc_array(ctx, out->branch, more, shown_branch);
+					out->branch_cap = more;
+				}
+				b.obj = p.obj;
+				b.num = p.num;
+				b.up = p.up;
+				out->branch[out->branches] = b;
+				p.up = out->branches++;
 				for (int i = pdf_array_len(ctx, kids) - 1; i >= 0; i--)
 				{
 					shown_page kid = p;
@@ -8480,9 +8911,23 @@ static void shown_walk(fz_context *ctx, pdf_document *doc, shown_pages *out)
 				}
 				continue;
 			}
-			if (num > 0 && num < out->marks)
-				out->mark[num] = 2;
+			if (kids || !pdf_name_eq(ctx, type, PDF_NAME(Page)))
+				out->odd = 1;
+			if (p.num > 0 && p.num < out->marks)
+				out->mark[p.num] = 1;
+			if (p.up >= 0)
+				out->branch[p.up].leaves++;
 			push_shown(ctx, &out->v, &out->n, &out->cap, p);
+		}
+		/* (A branch comes after the one it's in.) */
+		for (int i = out->branches - 1; i >= 0; i--)
+		{
+			shown_branch *b = &out->branch[i];
+			pdf_obj *count = pdf_dict_get(ctx, b->obj, PDF_NAME(Count));
+			if (!pdf_is_int(ctx, count) || pdf_to_int64(ctx, count) != b->leaves)
+				out->odd = 1;
+			if (b->up >= 0)
+				out->branch[b->up].leaves += b->leaves;
 		}
 	}
 	fz_always(ctx)
@@ -8490,6 +8935,42 @@ static void shown_walk(fz_context *ctx, pdf_document *doc, shown_pages *out)
 	fz_catch(ctx)
 		fz_rethrow(ctx);
 }
+
+/* Every object of `doc` can be come to without setting off a repair, which would make another file of it: MuPDF then
+ * takes the last copy of each object there is, listed or not. Comments and form fields aren't compared, but a page
+ * that's shown reads them. Throws otherwise. */
+static void no_repair_ahead(fz_context *ctx, pdf_document *doc)
+{
+	int n = pdf_xref_len(ctx, doc);
+	/* (Held, so that it isn't read again: its own strings aren't protected, and would come out decrypted.) */
+	pdf_obj *protection = pdf_keep_obj(ctx, pdf_resolve_indirect_chain(ctx, pdf_dict_get(ctx, pdf_trailer(ctx, doc), PDF_NAME(Encrypt))));
+	for (int i = 1; i < n; i++)
+	{
+		fz_try(ctx)
+		{
+			if (pdf_object_exists(ctx, doc, i))
+				pdf_drop_obj(ctx, pdf_load_object(ctx, doc, i));
+		}
+		fz_catch(ctx)
+			fz_ignore_error(ctx); /* unreadable, here as when it's shown */
+		if (doc->repair_attempted)
+		{
+			pdf_drop_obj(ctx, protection);
+			fz_throw(ctx, FZ_ERROR_FORMAT, "a file that needs repair");
+		}
+		if (i % 20000 == 0)
+			pdf_clear_xref(ctx, doc);
+	}
+	pdf_clear_xref(ctx, doc);
+	pdf_drop_obj(ctx, protection);
+}
+
+/* A font added to a page's list, by its name there. */
+typedef struct
+{
+	const char *name;
+	int page;
+} added_font;
 
 typedef struct
 {
@@ -8500,8 +8981,9 @@ typedef struct
 	fz_hash_table *seen;
 	int (*todo)[2];
 	int n, cap, met;
-	int added;   /* fonts were added that the page doesn't name */
-	int borrows; /* something drawn uses the page's resources without having its own */
+	/* Fonts added to a page's list since (the names are the document's). */
+	added_font *added;
+	int adds, add_cap;
 } sig_compare;
 
 static void meet(fz_context *ctx, sig_compare *c, int a, int b)
@@ -8600,8 +9082,9 @@ static int same_stream(fz_context *ctx, sig_compare *c, int a, int b, pdf_obj *d
 	int64_t len = pdf_to_int64(ctx, pdf_dict_get(ctx, da, PDF_NAME(Length)));
 	fz_buffer *x = NULL, *y = NULL;
 	int same = 0;
-	/* The very same place in the file, whole inside the signed part: nothing to read. */
-	if (a == b && ea && eb && ea->type == 'n' && eb->type == 'n' && ea->stm_ofs > 0 && ea->stm_ofs == eb->stm_ofs && len > 0 &&
+	/* The very same place in the file, whole inside the signed part: nothing to read. (The generation too: a protected
+	 * file's key depends on it. That the protection itself is the same is seen to first, in same_pages.) */
+	if (a == b && ea && eb && ea->gen == eb->gen && ea->type == 'n' && eb->type == 'n' && ea->stm_ofs > 0 && ea->stm_ofs == eb->stm_ofs && len > 0 &&
 		len == pdf_to_int64(ctx, pdf_dict_get(ctx, db, PDF_NAME(Length))) && len < c->end && ea->stm_ofs + len + 12 <= c->end)
 	{
 		unsigned char tail[13] = { 0 };
@@ -8636,9 +9119,9 @@ static int same_object(fz_context *ctx, sig_compare *c, int a, int b)
 {
 	pdf_obj *x, *y;
 	int n, stream;
-	/* Something that refers back to a page: the pages are compared as such. */
-	if (a > 0 && a < c->a.marks && c->a.mark[a] == 2 && b > 0 && b < c->b.marks && c->b.mark[b] == 2)
-		return 1;
+	/* Something drawn that's also part of the page tree: those are compared as pages, which leaves some of it out. */
+	if ((a > 0 && a < c->a.marks && c->a.mark[a]) || (b > 0 && b < c->b.marks && c->b.mark[b]))
+		fz_throw(ctx, FZ_ERROR_FORMAT, "a page used as something else");
 	x = object_of(ctx, c->was, a);
 	y = object_of(ctx, c->now, b);
 	if (!x || !y)
@@ -8646,9 +9129,6 @@ static int same_object(fz_context *ctx, sig_compare *c, int a, int b)
 	stream = pdf_obj_num_is_stream(ctx, c->was, a);
 	if (stream != pdf_obj_num_is_stream(ctx, c->now, b))
 		return 0;
-	if (pdf_is_dict(ctx, x) && !pdf_dict_get(ctx, x, PDF_NAME(Resources)) &&
-		(pdf_name_eq(ctx, pdf_dict_get(ctx, x, PDF_NAME(Subtype)), PDF_NAME(Form)) || pdf_name_eq(ctx, pdf_dict_get(ctx, x, PDF_NAME(Subtype)), PDF_NAME(Type3))))
-		c->borrows = 1;
 	if (!stream)
 		return same_value(ctx, c, x, y, 0);
 	/* A stream's dictionary, but for its length: that's the bytes'. */
@@ -8677,45 +9157,26 @@ static pdf_obj *content_at(fz_context *ctx, pdf_obj *contents, int i)
 	return pdf_is_array(ctx, contents) ? pdf_array_get(ctx, contents, i) : contents;
 }
 
-/* The page's content has the name anywhere, read as loosely as can be (inside strings and pictures too). */
-static int content_names(fz_context *ctx, pdf_obj *contents, const char *name)
+/* A font added to a page's list: kept to be looked for once all is compared (see names_added). */
+static void add_font(fz_context *ctx, sig_compare *c, const char *name, int page)
 {
-	int found = 0;
-	size_t want = strlen(name);
-	for (int k = 0; k < content_count(ctx, contents) && !found; k++)
+	for (int i = 0; i < c->adds; i++)
+		if (c->added[i].page == page && !strcmp(c->added[i].name, name))
+			return;
+	/* (Each is looked for in all that's drawn. A form adds a handful to one list, which all its pages may have.) */
+	if (c->adds == c->add_cap)
 	{
-		fz_buffer *buf;
-		pdf_obj *o = content_at(ctx, contents, k);
-		if (!pdf_is_stream(ctx, o))
-			continue;
-		buf = pdf_load_stream(ctx, o);
-		for (size_t i = 0; i < buf->len && !found; i++)
-		{
-			size_t at = i + 1, got = 0;
-			if (buf->data[i] != '/')
-				continue;
-			while (got < want && at < buf->len)
-			{
-				int ch = buf->data[at++];
-				if (ch == '#' && at + 1 < buf->len && hex_val(buf->data[at]) >= 0 && hex_val(buf->data[at + 1]) >= 0)
-				{
-					ch = hex_val(buf->data[at]) * 16 + hex_val(buf->data[at + 1]);
-					at += 2;
-				}
-				if (ch != (unsigned char)name[got])
-					break;
-				got++;
-			}
-			found = got == want;
-		}
-		fz_drop_buffer(ctx, buf);
+		int cap = c->add_cap ? c->add_cap * 2 : 64;
+		c->added = fz_realloc_array(ctx, c->added, cap, added_font);
+		c->add_cap = cap;
 	}
-	return found;
+	c->added[c->adds].name = name;
+	c->added[c->adds++].page = page;
 }
 
 /* The fonts of a page's resources. Filling in a form can add some, where the form's defaults (/DR) and the page have
- * one list: as long as the page's content doesn't name them, it's drawn the same. */
-static int same_fonts(fz_context *ctx, sig_compare *c, pdf_obj *contents, pdf_obj *a, pdf_obj *b)
+ * one list: as long as nothing on the page names them, it's drawn the same. */
+static int same_fonts(fz_context *ctx, sig_compare *c, int page, pdf_obj *a, pdf_obj *b)
 {
 	a = direct_of(ctx, c->was, a);
 	b = direct_of(ctx, c->now, b);
@@ -8729,11 +9190,7 @@ static int same_fonts(fz_context *ctx, sig_compare *c, pdf_obj *contents, pdf_ob
 	}
 	for (int i = 0; i < pdf_dict_len(ctx, b); i++)
 		if (!pdf_dict_get(ctx, a, pdf_dict_get_key(ctx, b, i)))
-		{
-			c->added = 1;
-			if (content_names(ctx, contents, pdf_to_name(ctx, pdf_dict_get_key(ctx, b, i))))
-				return 0;
-		}
+			add_font(ctx, c, pdf_to_name(ctx, pdf_dict_get_key(ctx, b, i)), page);
 	return 1;
 }
 
@@ -8743,13 +9200,13 @@ static int res_not_drawn(fz_context *ctx, pdf_obj *key)
 	return pdf_name_eq(ctx, key, PDF_NAME(ProcSet)) || pdf_name_eq(ctx, key, PDF_NAME(Encoding));
 }
 
-static int same_resources(fz_context *ctx, sig_compare *c, pdf_obj *contents, pdf_obj *a, pdf_obj *b)
+static int same_resources(fz_context *ctx, sig_compare *c, int page, pdf_obj *a, pdf_obj *b)
 {
 	a = direct_of(ctx, c->was, a);
 	b = direct_of(ctx, c->now, b);
 	if ((a && !pdf_is_dict(ctx, a)) || (b && !pdf_is_dict(ctx, b)))
 		return same_value(ctx, c, a, b, 0);
-	if (!same_fonts(ctx, c, contents, pdf_dict_get(ctx, a, PDF_NAME(Font)), pdf_dict_get(ctx, b, PDF_NAME(Font))))
+	if (!same_fonts(ctx, c, page, pdf_dict_get(ctx, a, PDF_NAME(Font)), pdf_dict_get(ctx, b, PDF_NAME(Font))))
 		return 0;
 	for (int i = 0; i < pdf_dict_len(ctx, a); i++)
 	{
@@ -8768,13 +9225,14 @@ static int same_resources(fz_context *ctx, sig_compare *c, pdf_obj *contents, pd
 	return 1;
 }
 
-/* Entries of a page that aren't what it shows: its place in the document, notes about it, and its comments and form
- * fields. (Any other that's changed counts, known or not.) */
+/* Entries of a page that aren't what it shows: its place in the document (/Type and /Parent: see shown_walk), notes about
+ * it, what's done when it's turned to, and its comments and form fields. (Any other that's changed counts, known or not.) */
 static int page_not_drawn(fz_context *ctx, pdf_obj *key)
 {
 	return pdf_name_eq(ctx, key, PDF_NAME(Annots)) || pdf_name_eq(ctx, key, PDF_NAME(Parent)) || pdf_name_eq(ctx, key, PDF_NAME(Type)) ||
 		!strcmp(pdf_to_name(ctx, key), "LastModified") || pdf_name_eq(ctx, key, PDF_NAME(PieceInfo)) || pdf_name_eq(ctx, key, PDF_NAME(Metadata)) ||
-		pdf_name_eq(ctx, key, PDF_NAME(StructParents)) || !strcmp(pdf_to_name(ctx, key), "Tabs") || pdf_name_eq(ctx, key, PDF_NAME(Thumb));
+		pdf_name_eq(ctx, key, PDF_NAME(StructParents)) || !strcmp(pdf_to_name(ctx, key), "Tabs") || pdf_name_eq(ctx, key, PDF_NAME(Thumb)) ||
+		pdf_name_eq(ctx, key, PDF_NAME(AA)) || !strcmp(pdf_to_name(ctx, key), "B");
 }
 
 /* Entries of a page that are compared with what it inherits, in same_page. */
@@ -8784,7 +9242,7 @@ static int page_apart(fz_context *ctx, pdf_obj *key)
 		pdf_name_eq(ctx, key, PDF_NAME(CropBox)) || pdf_name_eq(ctx, key, PDF_NAME(Rotate));
 }
 
-static int same_page(fz_context *ctx, sig_compare *c, shown_page *p, shown_page *q)
+static int same_page(fz_context *ctx, sig_compare *c, int page, shown_page *p, shown_page *q)
 {
 	pdf_obj *a = direct_of(ctx, c->was, p->obj), *b = direct_of(ctx, c->now, q->obj);
 	pdf_obj *ca, *cb;
@@ -8806,7 +9264,7 @@ static int same_page(fz_context *ctx, sig_compare *c, shown_page *p, shown_page 
 	for (int i = 0; i < n; i++)
 		if (!same_value(ctx, c, content_at(ctx, ca, i), content_at(ctx, cb, i), 0))
 			return 0;
-	if (!same_resources(ctx, c, ca, p->res, q->res))
+	if (!same_resources(ctx, c, page, p->res, q->res))
 		return 0;
 	for (int i = 0; i < pdf_dict_len(ctx, a); i++)
 	{
@@ -8823,26 +9281,256 @@ static int same_page(fz_context *ctx, sig_compare *c, shown_page *p, shown_page 
 	return 1;
 }
 
+/* Entries of the document's catalog that may change after a signature: nothing on a page is drawn with them. /AcroForm:
+ * the form, which may be filled in. (Any other that's changed counts, known or not.) */
+static int catalog_may_change(fz_context *ctx, pdf_obj *key)
+{
+	static const char *may[] = { "AcroForm", "DSS", "Extensions", "Version", "Metadata", "Perms", "Legal", "Outlines", "PageLabels",
+		"Names", "Dests", "OpenAction", "AA", "URI", "PageMode", "PageLayout", "ViewerPreferences", "StructTreeRoot", "MarkInfo", "Lang",
+		"PieceInfo", "SpiderInfo", "LastModified", "Threads", "AF", "Collection", "Requirements", "NeedsRendering", "Type" };
+	for (size_t i = 0; i < sizeof may / sizeof *may; i++)
+		if (!strcmp(pdf_to_name(ctx, key), may[i]))
+			return 1;
+	return pdf_name_eq(ctx, key, PDF_NAME(Pages)); /* compared page by page */
+}
+
+static int same_catalog(fz_context *ctx, sig_compare *c)
+{
+	pdf_obj *a = direct_of(ctx, c->was, pdf_dict_get(ctx, pdf_trailer(ctx, c->was), PDF_NAME(Root)));
+	pdf_obj *b = direct_of(ctx, c->now, pdf_dict_get(ctx, pdf_trailer(ctx, c->now), PDF_NAME(Root)));
+	for (int i = 0; i < pdf_dict_len(ctx, a); i++)
+	{
+		pdf_obj *key = pdf_dict_get_key(ctx, a, i);
+		if (!catalog_may_change(ctx, key) && !same_value(ctx, c, pdf_dict_get_val(ctx, a, i), pdf_dict_get(ctx, b, key), 0))
+			return 0;
+	}
+	for (int i = 0; i < pdf_dict_len(ctx, b); i++)
+	{
+		pdf_obj *key = pdf_dict_get_key(ctx, b, i);
+		if (!catalog_may_change(ctx, key) && !pdf_dict_get(ctx, a, key))
+			return 0;
+	}
+	return 1;
+}
+
+/* A protected file is read with the same key, by the same rules: /Encrypt, and the first part of /ID, which the key is
+ * made with. (Compared first: until then nothing else read from the file can be relied on.) */
+static int same_protection(fz_context *ctx, sig_compare *c)
+{
+	pdf_obj *t = pdf_trailer(ctx, c->was), *u = pdf_trailer(ctx, c->now);
+	pdf_obj *a = pdf_dict_get(ctx, t, PDF_NAME(Encrypt)), *b = pdf_dict_get(ctx, u, PDF_NAME(Encrypt));
+	if (!a && !b)
+		return 1;
+	return a && b && same_value(ctx, c, a, b, 0) &&
+		same_value(ctx, c, pdf_array_get(ctx, pdf_dict_get(ctx, t, PDF_NAME(ID)), 0), pdf_array_get(ctx, pdf_dict_get(ctx, u, PDF_NAME(ID)), 0), 0);
+}
+
+/* `buf` has one of the added names anywhere, read as loosely as can be (inside strings and pictures too). `own`: the
+ * font list of the thing it draws, whose fonts come first. `page`: only what was added to that one (-1: to any). */
+static int names_added(fz_context *ctx, sig_compare *c, fz_buffer *buf, pdf_obj *own, int page)
+{
+	for (size_t i = 0; i < buf->len; i++)
+	{
+		char name[256];
+		size_t at = i + 1;
+		int got = 0;
+		if (buf->data[i] != '/')
+			continue;
+		while (at < buf->len && got < (int)sizeof name - 1)
+		{
+			int ch = buf->data[at];
+			if (ch == 0 || strchr("\t\n\f\r ()<>[]{}/%", ch))
+				break;
+			at++;
+			/* (#00 isn't one: a name can't hold it.) */
+			if (ch == '#' && at + 1 < buf->len && hex_val(buf->data[at]) >= 0 && hex_val(buf->data[at + 1]) >= 0 &&
+				(buf->data[at] != '0' || buf->data[at + 1] != '0'))
+			{
+				ch = hex_val(buf->data[at]) * 16 + hex_val(buf->data[at + 1]);
+				at += 2;
+			}
+			name[got++] = (char)ch;
+		}
+		name[got] = 0;
+		for (int k = 0; k < c->adds; k++)
+		{
+			/* (Longer than fits here: as much as does decides.) */
+			if ((page >= 0 && c->added[k].page != page) || strncmp(c->added[k].name, name, sizeof name - 1))
+				continue;
+			if (!direct_of(ctx, c->now, pdf_dict_gets(ctx, own, c->added[k].name)))
+				return 1;
+		}
+	}
+	return 0;
+}
+
+/* What's still to be looked through for the added names: resources, or something drawn with content of its own. */
+typedef struct
+{
+	pdf_obj **v;
+	int n, cap;
+	unsigned char *seen; /* per object */
+	int seens;
+} drawn_list;
+
+static void drawn_add(fz_context *ctx, drawn_list *l, pdf_obj *o)
+{
+	int num = pdf_to_num(ctx, o);
+	if (!o)
+		return;
+	if (num > 0 && num < l->seens)
+	{
+		if (l->seen[num])
+			return;
+		l->seen[num] = 1;
+	}
+	if (l->n == l->cap)
+	{
+		int cap = l->cap ? l->cap * 2 : 64;
+		l->v = fz_realloc_array(ctx, l->v, cap, pdf_obj *);
+		l->cap = cap;
+	}
+	l->v[l->n++] = o;
+}
+
+/* `o`, a stream drawn as content, names an added font that `res`, its own resources, don't have. `page`: it's that page's
+ * content (-1: a drawing, a pattern, a mask or a letter, which can be on any; each is looked through once). */
+static int content_names(fz_context *ctx, sig_compare *c, drawn_list *l, pdf_obj *o, pdf_obj *res, int page)
+{
+	int num = pdf_to_num(ctx, o), found = 0;
+	fz_buffer *buf;
+	fz_var(found);
+	if (!pdf_is_stream(ctx, o))
+		return 0;
+	if (page < 0 && num > 0 && num < l->seens)
+	{
+		if (l->seen[num])
+			return 0;
+		l->seen[num] = 1;
+	}
+	buf = pdf_load_stream(ctx, o);
+	fz_try(ctx)
+		found = names_added(ctx, c, buf, pdf_dict_get(ctx, res, PDF_NAME(Font)), page);
+	fz_always(ctx)
+		fz_drop_buffer(ctx, buf);
+	fz_catch(ctx)
+		fz_rethrow(ctx);
+	return found;
+}
+
+/* The same of a drawing, pattern or mask, whose resources are looked through next. */
+static int drawing_names(fz_context *ctx, sig_compare *c, drawn_list *l, pdf_obj *o)
+{
+	pdf_obj *res = pdf_dict_get(ctx, o, PDF_NAME(Resources));
+	int found = content_names(ctx, c, l, o, res, -1);
+	drawn_add(ctx, l, res);
+	return found;
+}
+
+/* The same of the letters of a font that draws them. */
+static int letters_name(fz_context *ctx, sig_compare *c, drawn_list *l, pdf_obj *font)
+{
+	pdf_obj *res = pdf_dict_get(ctx, font, PDF_NAME(Resources)), *letters = pdf_dict_get(ctx, font, PDF_NAME(CharProcs));
+	int found = 0;
+	for (int i = 0; i < pdf_dict_len(ctx, letters) && !found; i++)
+		found = content_names(ctx, c, l, pdf_dict_get_val(ctx, letters, i), res, -1);
+	drawn_add(ctx, l, res);
+	return found;
+}
+
+/* A font added since is named by something the pages draw. MuPDF looks a name up in the resources of what's drawn and
+ * then in those of all it's drawn inside of, so an added font can reach every drawing, pattern, mask and letter that
+ * names one it doesn't have. */
+static int fonts_reach(fz_context *ctx, sig_compare *c)
+{
+	drawn_list l = { 0 };
+	int found = 0;
+	fz_var(l);
+	fz_var(found);
+	if (!c->adds)
+		return 0;
+	fz_try(ctx)
+	{
+		l.seens = pdf_xref_len(ctx, c->now);
+		l.seen = fz_calloc(ctx, l.seens + 1, 1);
+		for (int i = 0; i < c->b.n && !found; i++)
+		{
+			pdf_obj *contents = pdf_dict_get(ctx, c->b.v[i].obj, PDF_NAME(Contents));
+			int adds = 0;
+			for (int k = 0; k < c->adds && !adds; k++)
+				adds = c->added[k].page == i;
+			for (int k = 0; adds && !found && k < content_count(ctx, contents); k++)
+				found = content_names(ctx, c, &l, content_at(ctx, contents, k), NULL, i);
+			drawn_add(ctx, &l, c->b.v[i].res);
+		}
+		while (l.n > 0 && !found)
+		{
+			pdf_obj *res = l.v[--l.n], *d = pdf_dict_get(ctx, res, PDF_NAME(XObject));
+			for (int i = 0; i < pdf_dict_len(ctx, d) && !found; i++)
+			{
+				pdf_obj *o = pdf_dict_get_val(ctx, d, i);
+				if (!pdf_name_eq(ctx, pdf_dict_get(ctx, o, PDF_NAME(Subtype)), PDF_NAME(Image)))
+					found = drawing_names(ctx, c, &l, o);
+			}
+			d = pdf_dict_get(ctx, res, PDF_NAME(Pattern));
+			for (int i = 0; i < pdf_dict_len(ctx, d) && !found; i++)
+				found = drawing_names(ctx, c, &l, pdf_dict_get_val(ctx, d, i));
+			d = pdf_dict_get(ctx, res, PDF_NAME(ExtGState));
+			for (int i = 0; i < pdf_dict_len(ctx, d) && !found; i++)
+			{
+				pdf_obj *gs = pdf_dict_get_val(ctx, d, i);
+				found = drawing_names(ctx, c, &l, pdf_dict_getl(ctx, gs, PDF_NAME(SMask), PDF_NAME(G), NULL)) ||
+					letters_name(ctx, c, &l, pdf_array_get(ctx, pdf_dict_get(ctx, gs, PDF_NAME(Font)), 0));
+			}
+			d = pdf_dict_get(ctx, res, PDF_NAME(Font));
+			for (int i = 0; i < pdf_dict_len(ctx, d) && !found; i++)
+				found = letters_name(ctx, c, &l, pdf_dict_get_val(ctx, d, i));
+		}
+	}
+	fz_always(ctx)
+	{
+		fz_free(ctx, l.v);
+		fz_free(ctx, l.seen);
+	}
+	fz_catch(ctx)
+		fz_rethrow(ctx);
+	return found;
+}
+
 static int same_pages(fz_context *ctx, sig_compare *c)
 {
-	/* The layers shown and hidden. */
-	if (!same_value(ctx, c, pdf_dict_getp(ctx, pdf_trailer(ctx, c->was), "Root/OCProperties"), pdf_dict_getp(ctx, pdf_trailer(ctx, c->now), "Root/OCProperties"), 0))
-		return 0;
+	/* (Before anything is compared: how many objects there are says how much there can be to compare; see meet.) */
 	shown_walk(ctx, c->was, &c->a);
 	shown_walk(ctx, c->now, &c->b);
-	/* (/Count too: it's how many MuPDF, and so Paginaut, shows.) */
+	if (!same_protection(ctx, c))
+		return SIG_CHANGED;
+	/* The pages are the same objects, in the same order. (/Count too: it's how many MuPDF, and so Paginaut, shows.) */
 	if (c->a.n != c->b.n || pdf_count_pages(ctx, c->was) != pdf_count_pages(ctx, c->now))
-		return 0;
+		return SIG_CHANGED;
 	for (int i = 0; i < c->a.n; i++)
-		if (!same_page(ctx, c, &c->a.v[i], &c->b.v[i]))
-			return 0;
+		if (c->a.v[i].num != c->b.v[i].num)
+			return SIG_CHANGED;
+	/* The layers shown and hidden, the document's own colours, and whatever else it has. */
+	if (!same_catalog(ctx, c))
+		return SIG_CHANGED;
+	for (int i = 0; i < c->a.n; i++)
+		if (!same_page(ctx, c, i, &c->a.v[i], &c->b.v[i]))
+			return SIG_CHANGED;
 	while (c->n > 0)
 	{
 		int *pair = c->todo[--c->n];
 		if (!same_object(ctx, c, pair[0], pair[1]))
-			return 0;
+			return SIG_CHANGED;
 	}
-	return !(c->added && c->borrows);
+	if (fonts_reach(ctx, c))
+		return SIG_CHANGED;
+	return c->a.odd || c->b.odd || c->was->repair_attempted || c->now->repair_attempted ? SIG_UNKNOWN : SIG_SAME;
+}
+
+/* The file goes on after the first `end` bytes, or was changed since it was opened. */
+static int grew_since(fz_context *ctx, pdf_document *doc, int64_t end)
+{
+	return end <= 0 || doc->file_size != end || doc->num_incremental_sections > 0;
 }
 
 /* What the pages show now against what they showed when the file ended at `end`. `*now` is the whole file opened on its
@@ -8866,13 +9554,21 @@ static int pages_since(fz_context *ctx, pdf_document *doc, pdf_document **now, i
 			res = SIG_SAME;
 		else
 		{
+			/* The pages shown would be another reading of the file than this one. */
+			if (doc->repair_attempted)
+				fz_throw(ctx, FZ_ERROR_FORMAT, "a repaired file");
 			if (!*now)
+			{
 				*now = open_part(ctx, doc, size);
+				no_repair_ahead(ctx, *now);
+			}
+			if ((*now)->repair_attempted)
+				fz_throw(ctx, FZ_ERROR_FORMAT, "a file that needs repair");
 			c.now = *now;
 			c.end = end;
 			c.was = open_part(ctx, doc, end);
 			c.seen = fz_new_hash_table(ctx, 4096, 2 * sizeof(int), -1, NULL);
-			res = same_pages(ctx, &c) ? SIG_SAME : SIG_CHANGED;
+			res = same_pages(ctx, &c);
 		}
 	}
 	fz_always(ctx)
@@ -8881,6 +9577,7 @@ static int pages_since(fz_context *ctx, pdf_document *doc, pdf_document **now, i
 		drop_shown(ctx, &c.b);
 		fz_drop_hash_table(ctx, c.seen);
 		fz_free(ctx, c.todo);
+		fz_free(ctx, c.added);
 		drop_doc_part(ctx, doc, c.was);
 	}
 	fz_catch(ctx)
@@ -8921,15 +9618,14 @@ char *fo_sigs_json(fo_ctx *c, fo_doc *d)
 			char *name = pdf_load_field_name(CTX, f);
 			if (signed_)
 			{
+				int64_t end = sig_end(CTX, f);
+				/* (Not left to MuPDF's judgement below, which can end in an error.) */
+				changed = grew_since(CTX, pdf, end);
 				fz_try(CTX)
-				{
-					changed = pdf_signature_incremental_change_since_signing(CTX, pdf, f);
 					invalid = pdf_validate_signature(CTX, pdf, f);
-				}
 				fz_catch(CTX)
 					invalid = -2; /* damaged */
-				pages = pages_since(CTX, pdf, &now, sig_end(CTX, f));
-				/* (MuPDF's own answer can be missing: an error above.) */
+				pages = pages_since(CTX, pdf, &now, end);
 				if (pages != SIG_SAME)
 					changed = 1;
 				sig_limits(CTX, f, v, &mdp, &lock);
@@ -10798,8 +11494,15 @@ static void pa_norm_type(const char *type, char *out, size_t size)
 		}
 	}
 	out[n] = 0;
-	for (const char *pre = "closed choice of "; !strncmp(out, pre, strlen(pre)) || !strncmp(out, (pre = "open choice of "), strlen(pre)); pre = "closed choice of ")
+	for (;;)
+	{
+		const char *pre = "closed choice of ";
+		if (strncmp(out, pre, strlen(pre)))
+			pre = "open choice of ";
+		if (strncmp(out, pre, strlen(pre)))
+			break;
 		memmove(out, out + strlen(pre), strlen(out + strlen(pre)) + 1);
+	}
 }
 
 static int pa_in(const char *s, const char **list)
@@ -15079,7 +15782,7 @@ char *fo_pdfa_fix(fo_ctx *c, fo_doc *d, int part, const char *fonts, const char 
 	fz_catch(CTX)
 	{
 		if (keep)
-			pdf_abandon_operation(CTX, pdf);
+			abandon_step(CTX, pdf);
 		FAIL();
 		return NULL;
 	}

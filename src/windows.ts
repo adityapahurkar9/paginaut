@@ -12,7 +12,7 @@ import { textEdit } from "./textedit";
 import { pageSizeEdit } from "./pagesize";
 import { layoutEdit } from "./reflow/LayoutEditor";
 import type { FitMode, LayoutMode, ViewState } from "./render/Viewer";
-import { adoptTab, closeTabNow, openFiles, showToast, Tab } from "./store";
+import { adoptTab, closeTabNow, openFiles, settleEdits, showToast, Tab } from "./store";
 import { adoptMdSource, packMdSource, type MdCarried } from "./markdown";
 
 /** A tab on its way to another window: its own record of itself, as plain data. */
@@ -55,7 +55,18 @@ function busy(tab: Tab): string | null {
 
 /** The tab as plain data (the document stays open), or null when it can't move now (says why). */
 async function pack(tab: Tab): Promise<TabTransfer | null> {
-  const why = busy(tab);
+  let why = busy(tab);
+  if (why) {
+    showToast(why, 4000);
+    return null;
+  }
+  // Text still in its box stays behind with this window: into the document first, or the tab doesn't move.
+  if (!(await settleEdits(tab))) {
+    showToast(`${tab.name} can't be moved yet. ${tab.drafts.why || "What you typed last couldn't be put into the document."}`, 8000);
+    return null;
+  }
+  // (That took a moment.)
+  why = busy(tab);
   if (why) {
     showToast(why, 4000);
     return null;
@@ -103,7 +114,8 @@ export function attachTab(t: TabTransfer, index?: number) {
   const tab = new Tab(t.path);
   batch(() => {
     tab.info.value = d.info;
-    tab.pageCount.value = d.info.pageCount;
+    // (As shown: pages can have been deleted, and not saved yet.)
+    tab.pageCount.value = d.edits.order.length;
     tab.edits.value = d.edits;
     tab.history = History.from(d.history);
     tab.docChanged.value = d.docChanged;

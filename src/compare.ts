@@ -79,6 +79,11 @@ async function openSide(path: string, gen: number): Promise<CompareSide> {
   const side: CompareSide = { path, name: baseName(path), info: null, sizes: null };
   if (readsText(path)) return side;
   let info = await api.open(path);
+  // The comparison was closed (or another started) meanwhile: its documents are closed already, so this one goes now.
+  if (gen !== generation) {
+    void api.close(info.docId).catch(() => {});
+    throw new Error("stopped");
+  }
   owned.push(info.docId);
   let wrong = false;
   while (info.needsPassword) {

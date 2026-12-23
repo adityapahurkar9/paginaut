@@ -6,8 +6,9 @@ import { save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { annotTool, registerBoxer } from "./annots";
 import { openSignPane } from "./sign";
 import type { DocInfo, Widget } from "./api";
-import { adoptSaved, onDocReady, save } from "./pages";
+import { adoptSaved, onDocReady, save, whileSaving } from "./pages";
 import { onSignatureClick } from "./forms";
+import type { SigInfo } from "./sigtext";
 import { ask, askSecret, baseName, onLinux, samePath, settings, showToast, tabs, updateSettings, type Tab } from "./store";
 
 export interface CertSummary {
@@ -27,21 +28,6 @@ export interface CertSummary {
   pinpad: boolean;
 }
 
-export interface SigCheck {
-  intact: boolean;
-  signer: string;
-  issuer: string;
-  email: string;
-  trust: "trusted" | "expired" | "untrusted" | "incomplete" | "revoked" | "invalid" | "unknown";
-  detail: string;
-  notAfter: number;
-  /** Trusted timestamp (seconds since 1970), 0 when there's none. */
-  timestamp: number;
-  /** Who issued the timestamp. */
-  tsa: string;
-  timestampTrusted: boolean;
-}
-
 /** An online check of whether a signer's certificate was revoked. */
 export interface Revocation {
   status: "good" | "revoked" | "unknown";
@@ -56,32 +42,6 @@ export interface PfxChoice {
   path: string;
   password: string;
   cert: CertSummary;
-}
-
-export interface SigInfo {
-  i: number;
-  name: string;
-  page: number;
-  signed: boolean;
-  /** Something was saved after this signature (another signature, comments, form entries…). */
-  changed: boolean;
-  /** Whether what the pages show was changed after it (pages added, removed, moved or turned, their content, the layers
-   *  shown). "unknown": it couldn't be told, which is said as a warning, never taken for "same". */
-  pages?: "same" | "changed" | "unknown";
-  /** Saves ago a change beyond filling in forms and signing was saved (0: none, below 0: couldn't be judged). */
-  invalidAt: number;
-  /** What the signature allows after it: its certification level (1 nothing, 2 forms and signing, 3 comments too;
-   *  0: it doesn't certify), and whether it locks form fields. */
-  mdp?: number;
-  lock?: boolean;
-  end: number;
-  reason: string;
-  location: string;
-  m: string;
-  sub: string;
-  check?: SigCheck;
-  /** Signing time (seconds since 1970), from the signature. */
-  time?: number;
 }
 
 /** Everything about how the next signature is made, chosen in the dialog. */
@@ -118,107 +78,27 @@ export function docSigs(tab: Tab): Signal<SigInfo[] | null> {
   return s;
 }
 
+/** Each tab's last check, under way or done: its signatures, or null when they couldn't be read. */
+const checks = new WeakMap<Tab, Promise<SigInfo[] | null>>();
+
 /** Reads and checks the document's signatures (in the background). */
 export async function loadSignatures(tab: Tab) {
   const info = tab.info.value;
-  if (!info?.isPdf) {
-    docSigs(tab).value = [];
-    return;
-  }
-  try {
-    docSigs(tab).value = await invoke<SigInfo[]>("signatures", { doc: info.docId });
-  } catch {
-    docSigs(tab).value = [];
-  }
+  const check = info?.isPdf ? invoke<SigInfo[]>("signatures", { doc: info.docId }).catch(() => null) : Promise.resolve([]);
+  checks.set(tab, check);
+  const list = await check;
+  // (Checked again since, after a save: this answer is about how it was before.)
+  if (checks.get(tab) === check) docSigs(tab).value = list ?? [];
 }
 
-export type Verdict = "valid" | "warn" | "invalid";
-
-/** Adobe-style verdict for one signature. */
-export function verdictOf(s: SigInfo): Verdict {
-  const c = s.check;
-  if (!c || !c.intact || c.trust === "invalid" || c.trust === "revoked") return "invalid";
-  const later = laterChange(s);
-  if (later === "broken") return "invalid";
-  if (later === "unsure") return "warn";
-  // Expired since: valid only when a trusted timestamp proves it was signed while the certificate was good. On the
-  // signer's own word for the time, anyone holding an expired certificate could date a signature back.
-  if (c.trust === "expired") return c.timestamp && c.timestampTrusted ? "valid" : "warn";
-  return c.trust === "trusted" ? "valid" : "warn";
-}
-
-/**
- * Whether what was saved after the signature is something the signature allows. A signature covers the file up to
- * itself, and later changes are added after it. One that certifies the document or locks fields says what may still
- * change; an ordinary one says nothing against changes, so they don't break it, but a change to the pages themselves
- * (not comments, form entries or more signatures) is said, as a warning. "broken": a change it doesn't allow was saved
- * after it. "unsure": such a change after an ordinary signature, or one that can't be judged (it allows comments, and
- * what changed is more than filling in forms; or what the pages showed when it was signed couldn't be read).
- */
-export function laterChange(s: SigInfo): "ok" | "broken" | "unsure" {
-  if (!s.changed) return "ok";
-  const mdp = s.mdp ?? 0;
-  // Certified with no changes allowed: anything saved after it breaks it.
-  if (mdp === 1) return "broken";
-  // An ordinary signature forbids nothing, and what it signed is still there: not broken, but the pages shown now
-  // aren't the ones signed.
-  const pages = s.pages ?? "unknown";
-  if (!mdp && !s.lock) return pages === "same" ? "ok" : "unsure";
-  // No certification or lock allows the pages themselves to be changed, one that allows comments included.
-  if (pages === "changed") return "broken";
-  const at = s.invalidAt ?? 0;
-  if (at < 0) return "unsure";
-  if (at === 0) return pages === "same" ? "ok" : "unsure";
-  // More than filling in forms and signing was saved after it.
-  return mdp === 3 ? "unsure" : "broken";
-}
-
-export function describe(s: SigInfo): string {
-  const c = s.check;
-  if (!c) return "Not checked.";
-  if (!c.intact) return c.detail || "The signature doesn't match the document.";
-  const later = laterChange(s);
-  if (later === "broken") {
-    return (
-      (s.mdp === 1
-        ? "Not valid any more: this signature certified the document with no changes allowed, and changes were saved after it."
-        : s.mdp === 2
-          ? "Not valid any more: this signature certified the document allowing only forms to be filled in and signed, and other changes were saved after it."
-          : s.mdp === 3
-          ? "Not valid any more: this signature certified the document allowing forms and comments, and the pages themselves were changed after it."
-          : "Not valid any more: this signature locks parts of the document, and changes it doesn't allow were saved after it.") +
-      " Open the signed version to see exactly what was signed."
-    );
+/** The document's signatures, once they've been checked. Null: they couldn't be. */
+export async function signaturesOf(tab: Tab): Promise<SigInfo[] | null> {
+  if (!checks.has(tab)) void loadSignatures(tab);
+  for (;;) {
+    const check = checks.get(tab)!;
+    const list = await check;
+    if (checks.get(tab) === check) return list;
   }
-  const parts: string[] = [];
-  // With changes saved after it, what holds is only that the version signed is still in the file, unaltered.
-  const same =
-    later === "unsure" ? "the version that was signed is unaltered"
-    : s.changed ? "what the pages show hasn't been altered since it was signed"
-    : "the document hasn't been altered since it was signed";
-  const Same = same[0].toUpperCase() + same.slice(1);
-  const valid = later === "unsure" ? "" : "Signature is valid: ";
-  parts.push(
-    c.trust === "trusted" ? `${valid}${valid ? same : Same}, and ${onLinux ? "this system" : "Windows"} trusts the certificate.`
-    : c.trust === "expired" && c.timestamp && c.timestampTrusted ? `${valid}${valid ? same : Same}. ${c.detail}`
-    : c.trust === "expired" ? `${Same}, but when it was signed can't be confirmed. ${c.detail}`
-    : `${Same}, but the signer's identity couldn't be confirmed. ${c.detail}`,
-  );
-  if (c.timestamp && c.timestampTrusted) parts.push(`A trusted timestamp proves it was signed on ${new Date(c.timestamp * 1000).toLocaleString()}.`);
-  else if (c.timestamp) parts.push("It has a timestamp, but Windows doesn't trust the service that issued it.");
-  if (later === "unsure") {
-    parts.push(
-      s.pages !== "changed" && s.pages !== "same"
-        ? "Changes were saved after this signature, and Paginaut couldn't tell whether the pages still show what was signed (the file is damaged or unusually made)."
-        : !s.mdp && !s.lock
-        ? "The pages were changed after this signature: what they show now isn't what was signed."
-        : (s.invalidAt ?? 0) < 0
-        ? "Changes were saved after this signature, and Paginaut couldn't read the file's history to tell whether the signature allows them."
-        : "This signature certified the document allowing forms and comments, and changes were saved after it that may be more than that.",
-      "Open the signed version to see exactly what was signed.",
-    );
-  } else if (s.changed) parts.push("Changes were saved after this signature (for example more signatures, comments or form entries). Open the signed version to see exactly what was signed.");
-  return parts.join(" ");
 }
 
 /** Asks the signer's certificate authority, online, whether the certificate was revoked. */
@@ -364,35 +244,34 @@ async function finish(tab: Tab, setup: SignSetup, src: number, rect?: number[], 
         pin,
       },
     });
-  tab.saving.value = true;
   showToast(
     !setup.cert.hardware || setup.pfx ? "Signing…" : !onLinux ? "Signing… if your token asks for its PIN, type it in the token's window." : setup.cert.pinpad ? "Signing… type the PIN on the token's keypad." : "Signing…",
     60000,
   );
-  try {
-    let saved: DocInfo;
+  await whileSaving(tab, async () => {
     try {
-      saved = await sign(setup.timestamp);
+      let saved: DocInfo;
+      try {
+        saved = await sign(setup.timestamp);
+      } catch (e) {
+        // Only the timestamp failed (offline, or the service is down): nothing was saved; offer to sign without one.
+        const msg = String(e);
+        if (!msg.startsWith("TIMESTAMP|")) throw e;
+        const r = await ask("Sign without a timestamp?", `${msg.slice(10)} A timestamp proves when you signed and keeps the signature checkable after your certificate expires. You can sign without one.`, [
+          { label: "Cancel", value: "cancel" },
+          { label: "Sign without it", value: "sign", primary: true },
+        ]);
+        if (r !== "sign") return showToast("Not signed.");
+        if (setup.cert.hardware && !onLinux) showToast("Signing… if your token asks for its PIN again, type it in the token's window.", 60000);
+        saved = await sign(false);
+      }
+      await adoptSaved(tab, saved);
+      showToast(`Signed and saved ${baseName(saved.path)}`);
+      await loadSignatures(tab);
     } catch (e) {
-      // Only the timestamp failed (offline, or the service is down): nothing was saved; offer to sign without one.
-      const msg = String(e);
-      if (!msg.startsWith("TIMESTAMP|")) throw e;
-      const r = await ask("Sign without a timestamp?", `${msg.slice(10)} A timestamp proves when you signed and keeps the signature checkable after your certificate expires. You can sign without one.`, [
-        { label: "Cancel", value: "cancel" },
-        { label: "Sign without it", value: "sign", primary: true },
-      ]);
-      if (r !== "sign") return showToast("Not signed.");
-      if (setup.cert.hardware && !onLinux) showToast("Signing… if your token asks for its PIN again, type it in the token's window.", 60000);
-      saved = await sign(false);
+      showToast(String(e), 7000);
     }
-    await adoptSaved(tab, saved);
-    showToast(`Signed and saved ${baseName(saved.path)}`);
-    await loadSignatures(tab);
-  } catch (e) {
-    showToast(String(e), 7000);
-  } finally {
-    tab.saving.value = false;
-  }
+  });
 }
 
 // Reason and location are remembered for next time.

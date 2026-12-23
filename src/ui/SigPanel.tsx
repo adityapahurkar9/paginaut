@@ -3,16 +3,12 @@
 import { useState } from "preact/hooks";
 import { ShieldAlert, ShieldCheck, ShieldX, X } from "lucide-preact";
 import * as A from "../actions";
-import { checkRevocation, describe, docSigs, laterChange, openSignedVersion, verdictOf, type Revocation, type SigInfo, type Verdict } from "../dsc";
+import { checkRevocation, docSigs, openSignedVersion, type Revocation } from "../dsc";
+import { barText, describe, overall, verdictOf, type SigInfo, type Verdict } from "../sigtext";
 import { openSignPane } from "../sign";
-import type { Tab } from "../store";
+import { onLinux, type Tab } from "../store";
 
 const ICON: Record<Verdict, typeof ShieldCheck> = { valid: ShieldCheck, warn: ShieldAlert, invalid: ShieldX };
-
-function overall(list: SigInfo[]): Verdict {
-  const v = list.map(verdictOf);
-  return v.includes("invalid") ? "invalid" : v.includes("warn") ? "warn" : "valid";
-}
 
 const dismissed = new WeakSet<Tab>();
 
@@ -23,21 +19,10 @@ export function SigBar({ tab }: { tab: Tab }) {
   if (!signed.length || dismissed.has(tab)) return null;
   const v = overall(signed);
   const Icon = ICON[v];
-  const names = [...new Set(signed.map((s) => s.check?.signer || "unknown"))];
-  const who = names.length === 1 ? names[0] : `${names.length} people`;
-  // Two warnings that can both hold: neither hides the other.
-  const later = signed.filter((s) => laterChange(s) === "unsure");
-  const doubt = signed.some((s) => s.check && s.check.trust !== "trusted" && !(s.check.trust === "expired" && s.check.timestamp && s.check.timestampTrusted));
-  const changed = later.some((s) => s.pages === "changed") ? "The document was changed after signing" : "The document may have been changed after signing";
-  const text =
-    v === "valid" ? `Signed by ${who}. ${signed.length > 1 ? "All signatures are" : "The signature is"} valid.`
-    : v === "warn" && later.length ? `Signed by ${who}. ${changed}${doubt ? ", and the signer's certificate couldn't be confirmed" : ""}: see Details.`
-    : v === "warn" ? `Signed by ${who}. ${signed.some((s) => s.changed) ? "The pages are unchanged" : "Unchanged"} since signing, but the signer's certificate couldn't be confirmed.`
-    : `Signed by ${who}. At least one signature is invalid.`;
   return (
     <div class={`formbar sigbar ${v}`}>
       <Icon size={16} class="sig-ic" />
-      <span>{text}</span>
+      <span>{barText(signed)}</span>
       <button class="btn ghost" onClick={() => openSignPane("doc")}>
         Details
       </button>
@@ -91,7 +76,7 @@ export function DocSigs({ tab }: { tab: Tab }) {
                 <div class="muted">{when(s)}</div>
               </div>
             </div>
-            <p>{describe(s)}</p>
+            <p>{describe(s, onLinux ? "this system" : "Windows")}</p>
             <dl>
               {s.reason && (<><dt>Reason</dt><dd>{s.reason}</dd></>)}
               {s.location && (<><dt>Location</dt><dd>{s.location}</dd></>)}

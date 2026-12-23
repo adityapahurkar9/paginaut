@@ -1,6 +1,7 @@
 // Find in Read and Book modes: searches the reflowed text itself and marks
 // matches with the CSS Custom Highlight API (no DOM changes, so page layout
 // in Book mode is untouched).
+import { findPattern, matches, type FindOptions } from "../words";
 import { textOf, type Flow } from "./model";
 
 export interface FlowHit {
@@ -10,36 +11,19 @@ export interface FlowHit {
   to: number;
 }
 
-export interface FindOptions {
-  matchCase: boolean;
-  wholeWord: boolean;
-  regex: boolean;
-}
-
 const LIMIT = 20_000;
 
 export function searchFlow(flow: Flow, query: string, o: FindOptions): { hits: FlowHit[]; error?: string; limited: boolean } {
   const q = query.trim();
   if (!q) return { hits: [], limited: false };
-  let re: RegExp;
-  try {
-    const body = o.regex ? q : q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    re = new RegExp(o.wholeWord ? `\\b(?:${body})\\b` : body, o.matchCase ? "gu" : "giu");
-  } catch {
-    return { hits: [], error: "That pattern isn't valid.", limited: false };
-  }
+  const re = findPattern(q, o);
+  if (!re) return { hits: [], error: "That pattern isn't valid.", limited: false };
   const hits: FlowHit[] = [];
   flow.blocks.forEach((blk, b) => {
     if (blk.k === "img" || hits.length >= LIMIT) return;
-    const text = textOf(blk);
-    re.lastIndex = 0;
-    let m: RegExpExecArray | null;
-    while ((m = re.exec(text)) && hits.length < LIMIT) {
-      if (!m[0].length) {
-        re.lastIndex++;
-        continue;
-      }
-      hits.push({ b, from: m.index, to: m.index + m[0].length });
+    for (const [from, to] of matches(re, textOf(blk))) {
+      hits.push({ b, from, to });
+      if (hits.length >= LIMIT) return;
     }
   });
   return { hits, limited: hits.length >= LIMIT };

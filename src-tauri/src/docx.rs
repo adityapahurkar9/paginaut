@@ -164,9 +164,8 @@ pub fn write(d: &Doc, order: &[usize], path: &str, progress: &mut dyn FnMut(usiz
         ),
     ];
     // Written beside the chosen name and put in its place when whole.
-    let tmp = format!("{path}.paginaut-tmp");
-    let res = (|| -> Result<(), String> {
-        let file = std::fs::File::create(&tmp).map_err(|e| format!("Couldn't write {path}: {e}"))?;
+    crate::engine::write_beside(path, |tmp| {
+        let file = std::fs::File::create(tmp).map_err(|e| format!("Couldn't write {path}: {e}"))?;
         let mut z = Zip::new(std::io::BufWriter::new(file));
         let io = |e: std::io::Error| format!("Couldn't write {path}: {e}");
         for (name, data) in &parts {
@@ -175,11 +174,8 @@ pub fn write(d: &Doc, order: &[usize], path: &str, progress: &mut dyn FnMut(usiz
         for (name, pic) in &media {
             z.add(name, &pic.read(d)?.0).map_err(io)?;
         }
-        z.finish().map_err(io)?;
-        std::fs::rename(&tmp, path).or_else(|_| std::fs::copy(&tmp, path).map(drop)).map_err(io)
-    })();
-    let _ = std::fs::remove_file(&tmp);
-    res
+        z.finish().map(drop).map_err(io)
+    })
 }
 
 #[cfg(test)]

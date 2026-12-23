@@ -8,6 +8,7 @@ import { OPENABLE } from "../actions";
 import { OFFICE_EXT } from "../office";
 import { api, type InsertSource } from "../api";
 import { docSigs } from "../dsc";
+import { notAsked, ownNames } from "../names";
 import { parsePages } from "../ocr";
 import * as P from "../pages";
 import { baseName, openFiles, pathKey, samePath, showToast, tabs, type Tab } from "../store";
@@ -578,12 +579,14 @@ function SplitDialogInner({ tab }: { tab: Tab }) {
   const [ranges, setRanges] = useState("");
   const [mb, setMb] = useState("10");
   const [folder, setFolder] = useState(tab.path.replace(/[\\/][^\\/]+$/, ""));
-  const [sized, setSized] = useState<number[][] | null>(null);
+  const [sized, setSized] = useState<{ order: number[]; groups: number[][] } | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [replace, setReplace] = useState<string[] | null>(null);
   const close = () => !busy && (splitDialog.value = null);
   useEscape(close, [busy]);
+  // Pages were deleted, moved or added: what went wrong before isn't about these files.
+  useEffect(() => setError(""), [e.order]);
   const change = (f: () => void) => {
     f();
     setReplace(null);
@@ -591,16 +594,26 @@ function SplitDialogInner({ tab }: { tab: Tab }) {
   };
 
   // By size: the engine groups pages, counting shared fonts and pictures once per file.
+  // Worked out again when pages are deleted or moved, or the document changes: an answer for how it was is dropped.
+  const docId = tab.info.value?.docId;
+  const rev = tab.contentRev.value;
   useEffect(() => {
     if (by !== "size") return;
     setSized(null);
     const bytes = parseFloat(mb) * 1e6;
-    if (!(bytes > 0)) return;
+    if (!(bytes > 0) || docId === undefined) return;
+    let current = true;
     const t = setTimeout(() => {
-      api.splitBySize(tab.info.value!.docId, e.order, bytes).then(setSized).catch((err) => setError(String(err)));
+      api
+        .splitBySize(docId, e.order, bytes)
+        .then((groups) => current && setSized({ order: e.order, groups }))
+        .catch((err) => current && setError(String(err)));
     }, 250);
-    return () => clearTimeout(t);
-  }, [by, mb]);
+    return () => {
+      current = false;
+      clearTimeout(t);
+    };
+  }, [by, mb, e.order, docId, rev]);
 
   /** Files as display indices with a name each, or what's missing. */
   const plan = ((): { views: number[]; name: string }[] | string => {
@@ -626,23 +639,20 @@ function SplitDialogInner({ tab }: { tab: Tab }) {
     }
     if (by === "bookmarks") {
       if (!marks.length) return "This document has no bookmarks.";
-      const used = new Map<string, number>();
+      // Told apart as the system does: on Windows "Summary" and "SUMMARY" are one file, and the second part would
+      // replace the first.
+      const names = ownNames(marks.map((m) => `${stem} - ${safeName(m.title)}`), pathKey);
       return marks.map((m, i) => {
         // Pages before the first bookmark go with it.
         const from = i === 0 ? 0 : m.view;
         const to = i + 1 < marks.length ? marks[i + 1].view : count;
-        const base = `${stem} - ${safeName(m.title)}`;
-        // Counted as the system tells files apart: on Windows "Summary" and "SUMMARY" are one file, and the second
-        // part would replace the first.
-        const n = (used.get(pathKey(base)) ?? 0) + 1;
-        used.set(pathKey(base), n);
-        return { views: Array.from({ length: to - from }, (_, k) => from + k), name: n > 1 ? `${base} (${n})` : base };
+        return { views: Array.from({ length: to - from }, (_, k) => from + k), name: names[i] };
       });
     }
-    if (!sized) return "Working out the files…";
+    if (!sized || sized.order !== e.order) return "Working out the files…";
     const viewOf = new Map<number, number>();
     e.order.forEach((src, v) => viewOf.set(src, v));
-    return numbered(sized.map((g) => g.map((src) => viewOf.get(src)!)));
+    return numbered(sized.groups.map((g) => g.map((src) => viewOf.get(src)!)));
   })();
 
   const sep = folder.includes("/") && !folder.includes("\\") ? "/" : "\\";
@@ -659,13 +669,12 @@ function SplitDialogInner({ tab }: { tab: Tab }) {
     const paths = plan.map((p) => pathOf(p.name));
     const clash = paths.find(isOpen);
     if (clash) return setError(`${baseName(clash)} is open in Paginaut. Close it first, or choose another folder.`);
-    if (!replace) {
-      const existing = await api.existingFiles(paths);
-      if (existing.length) return setReplace(existing);
-    }
     setBusy(true);
     const t0 = performance.now();
     try {
+      // Every file that would be replaced has been named first: other pages by now can make other files.
+      const existing = await api.existingFiles(paths);
+      if (notAsked(existing, asked, pathKey).length) return setReplace(existing);
       await api.saveParts(tab.info.value!.docId, plan.map((p, i) => ({ pages: p.views.map((v) => e.order[v]), path: paths[i] })), e.rot);
       splitDialog.value = null;
       showToast(`Split into ${plural(plan.length, "file")} in ${baseName(folder)} · ${Math.round(performance.now() - t0)} ms`, 4000);
@@ -677,6 +686,9 @@ function SplitDialogInner({ tab }: { tab: Tab }) {
   };
 
   const shown = typeof plan === "string" ? [] : plan.slice(0, 6);
+  // Of the files asked about, those that would still be made.
+  const made = new Set(typeof plan === "string" ? [] : plan.map((p) => pathKey(pathOf(p.name))));
+  const asked = replace?.filter((p) => made.has(pathKey(p))) ?? [];
   return (
     <ToolFrame id="split" title="Split into files">
       <span class="muted">Saves parts of this document as separate PDFs. The document itself stays as it is.</span>
@@ -753,10 +765,10 @@ function SplitDialogInner({ tab }: { tab: Tab }) {
           {plan.length > shown.length && <span class="muted">… and {plural(plan.length - shown.length, "more file")}</span>}
         </div>
       )}
-      {replace && (
+      {asked.length > 0 && (
         <div class="tool-note warn">
-          {replace.length === 1 ? `${baseName(replace[0])} already exists.` : `${replace.length} of these files already exist.`} Split again to replace{" "}
-          {replace.length === 1 ? "it" : "them"}.
+          {asked.length === 1 ? `${baseName(asked[0])} already exists.` : `${asked.length} of these files already exist.`} Split again to replace{" "}
+          {asked.length === 1 ? "it" : "them"}.
         </div>
       )}
       {error && <span class="error-text">{error}</span>}
@@ -766,7 +778,7 @@ function SplitDialogInner({ tab }: { tab: Tab }) {
           Cancel
         </button>
         <button class="btn pri" disabled={busy || typeof plan === "string"} onClick={() => void run()}>
-          {busy ? "Splitting…" : typeof plan === "string" ? "Split" : `${replace ? "Replace and split" : "Split"} into ${plural(plan.length, "file")}`}
+          {busy ? "Splitting…" : typeof plan === "string" ? "Split" : `${asked.length ? "Replace and split" : "Split"} into ${plural(plan.length, "file")}`}
         </button>
       </div>
     </ToolFrame>

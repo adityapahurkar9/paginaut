@@ -187,6 +187,114 @@ fn main() {
         engine.close(t.doc_id);
     }
 
+    // A word longer than its paragraph was wide: all of it is there, past the old edge, and the rest wraps as before.
+    {
+        let opened = || {
+            let p = format!("{tmp}/long-word.pdf");
+            std::fs::copy(format!("{dir}/outline-links.pdf"), &p).unwrap();
+            let t = engine.open(&p).unwrap();
+            engine.doc(t.doc_id).unwrap().forms_init().unwrap();
+            t
+        };
+        let all = |d: &paginaut_lib::engine::Doc| d.area_text(0, [0.0, 0.0, 2000.0, 2000.0]).unwrap().split_whitespace().collect::<Vec<_>>().join(" ");
+        for (was, new, word) in [("Introduction", "IntroductionFIRST", "IntroductionFIRST"), ("3. Reading", "3. ReadingSECONDANDTHIRD again", "ReadingSECONDANDTHIRD")] {
+            for (a, name) in [("l", "left"), ("r", "right"), ("c", "centred")] {
+                let t = opened();
+                let ld = engine.doc(t.doc_id).unwrap();
+                let mut at = ld.paragraphs(0).unwrap().into_iter().find(|p| p.t == was).unwrap();
+                at.a = a.into();
+                ld.edit_text(0, &TextEdit { para: at, text: new.into(), runs: None }).unwrap();
+                let text = all(&ld);
+                check(&format!("a long word, {name}"), text.contains(word), text.chars().skip(130).collect());
+                drop(ld);
+                engine.close(t.doc_id);
+            }
+            let t = opened();
+            let ld = engine.doc(t.doc_id).unwrap();
+            let para = ld.paragraphs(0).unwrap().into_iter().find(|p| p.t == was).unwrap();
+            ld.edit_text(0, &TextEdit { para: para.clone(), text: new.into(), runs: Some(vec![(new.into(), 1)]) }).unwrap();
+            check("a long word in bold", all(&ld).contains(word), String::new());
+            let e = ld.paragraphs(0).unwrap().into_iter().find(|p| p.t.contains(word));
+            check("it starts where it did", e.as_ref().is_some_and(|e| (e.r[0] - para.r[0]).abs() < 1.0), format!("{:?} -> {:?}", para.r, e.map(|e| e.r)));
+            drop(ld);
+            engine.close(t.doc_id);
+        }
+        let t = opened();
+        let ld = engine.doc(t.doc_id).unwrap();
+        let set = |was: &str, new: &str| {
+            let para = ld.paragraphs(0).unwrap().into_iter().find(|p| p.t == was).unwrap();
+            ld.edit_text(0, &TextEdit { para, text: new.into(), runs: None })
+        };
+        // One that would run off the page is moved back onto it; one that can't fit is refused, and nothing is changed.
+        let wide = format!("Reading{}", "W".repeat(35));
+        set("5. Signing", &wide).unwrap();
+        let got = all(&ld);
+        check("a word that reaches the page's edge", got.contains(&wide), got.chars().skip(130).collect());
+        let e = set("6. Tools", &"W".repeat(80));
+        check("a word wider than the page is refused", e.as_ref().is_err_and(|e| e.contains("wider than the page")) && all(&ld).contains("6. Tools"), format!("{e:?}"));
+        set("Introduction", "IntroductionFIRST").unwrap();
+        set("3. Reading", "3. ReadingSECONDANDTHIRD again").unwrap();
+        drop(ld);
+        let saved = engine.save(t.doc_id, (0..t.page_count).collect(), vec![0; t.page_count], None).unwrap();
+        let text = all(&engine.doc(saved.doc_id).unwrap());
+        check("long words, saved", text.contains("IntroductionFIRST") && text.contains("ReadingSECONDANDTHIRD again"), text.chars().take(160).collect());
+        engine.close(saved.doc_id);
+    }
+
+    // The same thing added, undone and added again: it looks the same both times (what undo took out with it, a font or a
+    // picture, was thought to be there still).
+    {
+        let p = format!("{tmp}/undone.pdf");
+        std::fs::copy(format!("{dir}/outline-links.pdf"), &p).unwrap();
+        let t = engine.open(&p).unwrap();
+        let ud = engine.doc(t.doc_id).unwrap();
+        ud.forms_init().unwrap();
+        let look = || ud.area_data(0, [0.0, 0.0, 612.0, 700.0], 0, "png", 72.0).unwrap();
+        let comment = |text: &str| {
+            let e = paginaut_lib::engine::mupdf::AnnotEdit { rect: Some([100.0, 400.0, 400.0, 440.0]), contents: Some(text.into()), ..Default::default() };
+            ud.annot_edit(0, None, Some("FreeText"), e, false, "tester").unwrap();
+        };
+        let words = |runs: Option<Vec<(String, u8)>>| {
+            let para = ud.paragraphs(0).unwrap().into_iter().find(|p| p.t == "3. Reading").unwrap();
+            ud.edit_text(0, &TextEdit { para, text: "3. Read on".into(), runs }).unwrap();
+        };
+        let stamp = || {
+            let part = StampPart { text: Some("Stamped again".into()), image: None, font: Some("serif".into()), size: 14.0, color: [0.0; 3], bold: false, align: None, width: 200.0, height: 0.0, valign: 0, matrix: [1.0, 0.0, 0.0, 1.0, 300.0, 600.0], opacity: 1.0 };
+            ud.stamp_pages(&[StampPage { page: 0, parts: vec![part] }], "Header", false, false).unwrap();
+        };
+        let plain = look();
+        let adding: [(&str, &dyn Fn()); 6] = [
+            ("a paragraph", &|| words(None)),
+            ("bold words", &|| words(Some(vec![("3. Read on".into(), 1)]))),
+            ("a picture", &|| ud.picture_edit(0, [0.0; 4], 3, [100.0, 450.0, 300.0, 580.0], &photo).unwrap()),
+            ("a comment", &|| comment("Plain words")),
+            ("a comment in other scripts", &|| comment("Words \u{0939}\u{093f} \u{0416}")),
+            ("a header", &stamp),
+        ];
+        for (name, add) in adding {
+            add();
+            let first = look();
+            ud.undo(false).unwrap();
+            check(&format!("{name}: undone"), look() == plain && first != plain, String::new());
+            add();
+            check(&format!("{name}: added again after undo"), look() == first, String::new());
+            ud.undo(false).unwrap();
+            ud.undo(true).unwrap();
+            check(&format!("{name}: undone and redone"), look() == first, String::new());
+            ud.undo(false).unwrap();
+        }
+        // What an earlier step added stays known: it isn't put in the file twice.
+        words(None);
+        comment("Plain words");
+        ud.undo(false).unwrap();
+        comment("Plain words");
+        let both = look();
+        drop(ud);
+        let saved = engine.save(t.doc_id, (0..t.page_count).collect(), vec![0; t.page_count], None).unwrap();
+        check("the same when saved", engine.doc(saved.doc_id).unwrap().area_data(0, [0.0, 0.0, 612.0, 700.0], 0, "png", 72.0).unwrap() == both, String::new());
+        engine.close(saved.doc_id);
+    }
+
     // Saved and reopened.
     let n = info.page_count;
     let saved = engine.save(info.doc_id, (0..n).collect(), vec![0; n], None).unwrap();

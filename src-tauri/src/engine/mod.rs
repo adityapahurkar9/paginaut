@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use once_cell::sync::Lazy;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -516,8 +517,11 @@ pub struct FormChange {
 #[serde(rename_all = "camelCase")]
 pub struct SearchOptions {
     pub match_case: bool,
-    /// The needle is a regular expression (whole-word search is sent as \b…\b).
+    /// The needle is a regular expression.
     pub regex: bool,
+    /// Only matches that are whole words, in any script (a pattern's own \b knows A to Z only).
+    #[serde(default)]
+    pub whole_word: bool,
     /// Include the text of the line around each hit (for result lists).
     pub snippets: bool,
     /// Page to start from (the one you're looking at); the search wraps around.
@@ -538,7 +542,7 @@ pub struct SearchEnd {
 
 impl SearchOptions {
     fn flags(&self) -> i32 {
-        (self.match_case as i32) | ((self.regex as i32) << 1)
+        (self.match_case as i32) | ((self.regex as i32) << 1) | ((self.whole_word as i32) << 2)
     }
 }
 
@@ -1818,8 +1822,8 @@ impl Engine {
             return Err("This PDF was made from an Office file. Use Save as PDF to keep it.".into());
         }
         let backing = d.backing.lock().clone();
-        // Never the file a kept copy is (the open document reads it).
-        let tmp = [format!("{cur}.paginaut-tmp"), format!("{cur}.paginaut-tmp2")].into_iter().find(|t| backing.as_deref() != Some(t.as_str())).unwrap_or_default();
+        // The new file beside the old one, when there has to be one (a kept copy has a name of its own: see `beside`).
+        let mut tmp = None;
         // The passwords that open the saved file (new ones when the protection changes; the owner's keeps it changeable).
         let new_pw = match &opts.protect {
             Some(p) if p.remove => None,
@@ -1897,22 +1901,25 @@ impl Engine {
             } else {
                 // Written beside the file, then copied over it. The file must be writable first (another program can hold
                 // it), since the copy is made after the open document has moved over to the new file.
-                let ready = writable(&cur)
-                    .and_then(|_| write(&inner.doc, &tmp))
-                    .and_then(|_| open_saved(&tmp));
-                match ready {
-                    Err(e) => {
-                        let _ = std::fs::remove_file(&tmp);
-                        Err(e)
+                let made = writable(&cur).and_then(|_| beside(&cur));
+                let ready = made.and_then(|t| {
+                    let saved = write(&inner.doc, &t).and_then(|_| open_saved(&t));
+                    if saved.is_err() {
+                        let _ = std::fs::remove_file(&t);
                     }
-                    Ok(saved) => {
+                    Ok((saved?, t))
+                });
+                match ready {
+                    Err(e) => Err(e),
+                    Ok((saved, new)) => {
+                        let tmp: &String = tmp.insert(new);
                         // From here the open document is the saved copy (and the original is no longer held open).
                         inner.doc = saved;
-                        if let Err(e) = copy_with_retry(&tmp, &cur) {
+                        if let Err(e) = copy_with_retry(tmp, &cur) {
                             // Everything is in the copy beside the file: kept, and the document goes on from it.
                             drop(inner);
                             let old = d.backing.lock().replace(tmp.clone());
-                            if let Some(old) = old.filter(|o| *o != tmp) {
+                            if let Some(old) = old {
                                 let _ = std::fs::remove_file(old);
                             }
                             if opts.protect.is_some() {
@@ -1924,7 +1931,7 @@ impl Engine {
                             info.not_saved = Some(format!(
                                 "{} couldn't be replaced ({e}). Your changes are kept, in a copy beside it ({}) until a save works: save again.",
                                 file_name(&cur),
-                                file_name(&tmp)
+                                file_name(tmp)
                             ));
                             return Ok(info);
                         }
@@ -1945,7 +1952,9 @@ impl Engine {
         inner.doc = open_saved(&out)?;
         drop(inner);
         // The temporary copy and a kept one are closed now and can go.
-        let _ = std::fs::remove_file(&tmp);
+        if let Some(tmp) = tmp {
+            let _ = std::fs::remove_file(tmp);
+        }
         if let Some(old) = d.backing.lock().take() {
             let _ = std::fs::remove_file(old);
         }
@@ -2112,6 +2121,14 @@ impl Engine {
     /// unsaved changes are included; it's left as it is. Returns each file's size.
     pub fn save_parts(&self, id: DocId, parts: Vec<Part>, rot: Vec<i32>) -> Result<Vec<u64>, String> {
         let d = self.doc(id)?;
+        // Two parts of one name: the second would replace the first. Refused before anything is written.
+        let mut names = std::collections::HashSet::new();
+        for p in &parts {
+            let full = std::path::absolute(&p.path).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| p.path.clone());
+            if !names.insert(path_key(&full)) {
+                return Err(format!("Two of the files would have the same name, {}. Nothing was saved.", file_name(&p.path)));
+            }
+        }
         let write = |path: &str, f: &dyn Fn(&str) -> Result<(), String>| -> Result<u64, String> {
             write_beside(path, f)?;
             Ok(std::fs::metadata(path).map(|m| m.len()).unwrap_or(0))
@@ -2183,9 +2200,15 @@ impl Engine {
 
     /// Writes the pages in `order` (turned by `rot`) with one of MuPDF's writers ("docx", "txt"…).
     pub fn write_document(&self, id: DocId, order: &[usize], rot: &[i32], path: &str, format: &str, options: &str) -> Result<(), String> {
+        self.write_document_until(id, order, rot, path, format, options, None)
+    }
+
+    /// The same, ending with "stopped" (and nothing written) at the next page once `stop` is set.
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_document_until(&self, id: DocId, order: &[usize], rot: &[i32], path: &str, format: &str, options: &str, stop: Option<&std::sync::atomic::AtomicBool>) -> Result<(), String> {
         let d = self.doc(id)?;
         let inner = d.inner.lock();
-        inner.doc.write_document(path, format, options, order, rot)
+        write_beside(path, |t| inner.doc.write_document(t, format, options, order, rot, stop))
     }
 
     /// Makes a PDF of a file that isn't one (a web page, e-book, picture, XPS; an Office file through its converter).
@@ -2592,13 +2615,125 @@ fn writable(path: &str) -> Result<(), String> {
     std::fs::OpenOptions::new().write(true).open(path).map(drop).map_err(|e| format!("Couldn't write {}: {e}", file_name(path)))
 }
 
+/// An empty file made beside `target`, under a name nothing had: `target`'s own with .paginaut-tmp after it. A file of
+/// that name that's there already is someone's (a copy kept after a save that failed), and is left alone.
+pub(crate) fn beside(target: &str) -> Result<String, String> {
+    let mut n = 1;
+    loop {
+        let tmp = if n == 1 { format!("{target}.paginaut-tmp") } else { format!("{target}.paginaut-tmp{n}") };
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(_) => return Ok(tmp),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n < 10_000 => n += 1,
+            Err(e) => return Err(format!("Couldn't write {}: {e}", file_name(target))),
+        }
+    }
+}
+
+/// Puts the new file `tmp` where `path` is, with the old one's permissions. False: it couldn't be, and the old one is
+/// still there.
+#[cfg(not(windows))]
+pub(crate) fn take_place(tmp: &Path, path: &Path) -> bool {
+    std::fs::rename(tmp, path).is_ok()
+}
+#[cfg(windows)]
+pub(crate) fn take_place(tmp: &Path, path: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::{ReplaceFileW, REPLACE_FILE_FLAGS};
+    // (A rename would leave it with those of the folder. The old file is kept under another name until it's done:
+    // without that, Windows can fail with neither file under this one.)
+    let dir = path.parent().unwrap_or(Path::new(""));
+    let old = (0..).map(|n| dir.join(format!("paginaut-old-{}-{n}.tmp", std::process::id()))).find(|p| p.symlink_metadata().is_err()).unwrap();
+    let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<u16>>();
+    let (to, from, keep) = (wide(path), wide(tmp), wide(&old));
+    // SAFETY: three names that end in a zero and outlive the call.
+    let done = unsafe { ReplaceFileW(PCWSTR(to.as_ptr()), PCWSTR(from.as_ptr()), PCWSTR(keep.as_ptr()), REPLACE_FILE_FLAGS(0), None, None) }.is_ok();
+    if !done && !path.exists() {
+        let _ = std::fs::rename(&old, path);
+    }
+    if path.exists() {
+        let _ = std::fs::remove_file(&old);
+    }
+    done
+}
+
+/// A new file can take the old one's place: it has the same owner, and the old one no second name (a hard link).
+#[cfg(unix)]
+pub(crate) fn can_stand_in(new: &std::fs::Metadata, old: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    new.uid() == old.uid() && new.gid() == old.gid() && old.nlink() == 1
+}
+#[cfg(not(unix))]
+pub(crate) fn can_stand_in(_: &std::fs::Metadata, _: &std::fs::Metadata) -> bool {
+    true
+}
+
+/// Gives the new file `tmp` the permissions of `old`, before anything is written into it: until it's in place it would
+/// have the folder's, which can let more people read it.
+#[cfg(windows)]
+fn same_permissions(tmp: &Path, old: &Path) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Security::{GetFileSecurityW, SetFileSecurityW, DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
+    let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<u16>>();
+    let (tmp, old) = (wide(tmp), wide(old));
+    let mut len = 0;
+    // SAFETY: names that end in a zero; the first call only asks for the size, the second gets a buffer of that size
+    // (aligned as the structure in it needs).
+    unsafe {
+        let _ = GetFileSecurityW(PCWSTR(old.as_ptr()), DACL_SECURITY_INFORMATION.0, None, 0, &mut len);
+        let mut sd = vec![0u64; (len as usize).div_ceil(8)];
+        let ptr = PSECURITY_DESCRIPTOR(sd.as_mut_ptr().cast());
+        // (Not to be read, or the drive has none: it takes the old file's as it takes its place.)
+        if len > 0 && GetFileSecurityW(PCWSTR(old.as_ptr()), DACL_SECURITY_INFORMATION.0, Some(ptr), len, &mut len).as_bool() {
+            let _ = SetFileSecurityW(PCWSTR(tmp.as_ptr()), DACL_SECURITY_INFORMATION, ptr);
+        }
+    }
+}
+#[cfg(not(windows))]
+fn same_permissions(tmp: &Path, old: &Path) {
+    if let Ok(m) = std::fs::metadata(old) {
+        let _ = std::fs::set_permissions(tmp, m.permissions());
+    }
+}
+
 /// Writes a file with `write` into a temporary file beside `target`, then puts it in its place, so a failure never
-/// leaves half a file (or a damaged original) at `target`.
-fn write_beside(target: &str, write: impl FnOnce(&str) -> Result<(), String>) -> Result<(), String> {
-    let tmp = format!("{target}.paginaut-tmp");
-    let res = write(&tmp).and_then(|_| std::fs::rename(&tmp, target).or_else(|_| copy_with_retry(&tmp, target)).map_err(|e| e.to_string()));
+/// leaves half a file (or a damaged original) at `target`. A file there that mayn't be written is left as it is; one
+/// that's replaced keeps its permissions, and a link stays a link (what it points at is replaced).
+pub(crate) fn write_beside(target: &str, write: impl FnOnce(&str) -> Result<(), String>) -> Result<(), String> {
+    // (On Linux the folder's permissions alone would let it be replaced.)
+    if std::fs::metadata(target).is_ok_and(|m| m.permissions().readonly()) {
+        return Err(format!("Couldn't write {}: it's read-only.", file_name(target)));
+    }
+    let real = match std::fs::symlink_metadata(target) {
+        Ok(m) if m.file_type().is_symlink() => std::fs::canonicalize(target).ok().map(|p| p.to_string_lossy().into_owned()),
+        _ => None,
+    };
+    let target = real.as_deref().unwrap_or(target);
+    let there = std::fs::metadata(target).ok();
+    let tmp = beside(target)?;
+    let (new, to) = (Path::new(&tmp), Path::new(target));
+    if there.is_some() {
+        same_permissions(new, to);
+    }
+    let res = write(&tmp).and_then(|_| {
+        let placed = match &there {
+            Some(old) => std::fs::metadata(new).is_ok_and(|m| can_stand_in(&m, old)) && take_place(new, to),
+            None => std::fs::rename(new, to).is_ok(),
+        };
+        if placed { Ok(()) } else { copy_with_retry(&tmp, target) }
+    });
     let _ = std::fs::remove_file(&tmp);
     res
+}
+
+/// A path as the system tells files apart: on Windows and macOS "Report.pdf" and "report.pdf" are one file, on Linux two.
+pub(crate) fn path_key(path: &str) -> String {
+    if cfg!(any(windows, target_os = "macos")) {
+        path.to_lowercase()
+    } else {
+        path.to_string()
+    }
 }
 
 /// Page `i`'s label from the document's label ranges (see fo_pdf_page_label_ranges_json): the range's prefix and
@@ -2629,6 +2764,21 @@ fn label_of(ranges: &[mupdf::LabelRange], i: usize) -> String {
         _ => String::new(),
     };
     format!("{}{num}", r.p)
+}
+
+/// Renames a file or folder that was just written. On Windows a virus scanner or the search index often has it open at
+/// that moment, and the rename fails with "used by another process": then it's tried again, for up to three seconds.
+pub(crate) fn rename_new(from: impl AsRef<std::path::Path>, to: impl AsRef<std::path::Path>) -> std::io::Result<()> {
+    let (from, to) = (from.as_ref(), to.as_ref());
+    // ERROR_SHARING_VIOLATION and ERROR_LOCK_VIOLATION. A folder with an open file in it is "access denied".
+    let held = |e: &std::io::Error| cfg!(windows) && (matches!(e.raw_os_error(), Some(32 | 33)) || e.raw_os_error() == Some(5) && from.is_dir());
+    for _ in 0..60 {
+        match std::fs::rename(from, to) {
+            Err(e) if held(&e) => std::thread::sleep(std::time::Duration::from_millis(50)),
+            done => return done,
+        }
+    }
+    std::fs::rename(from, to)
 }
 
 /// Copies over a file that other readers may still have open for a moment.
@@ -2685,6 +2835,101 @@ fn render_now(d: &Doc, req: &RenderReq, ctl: &Ctl) -> Result<Option<Rendered>, S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_new_file_held_for_a_moment_is_renamed() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("paginaut-rename-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (from, to) = (dir.join("a"), dir.join("b"));
+        std::fs::write(&from, "new").unwrap();
+        let scanner = std::fs::OpenOptions::new().read(true).share_mode(1).open(&from).unwrap();
+        assert_eq!(std::fs::rename(&from, &to).unwrap_err().raw_os_error(), Some(32));
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            drop(scanner);
+        });
+        rename_new(&from, &to).unwrap();
+        t.join().unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), b"new");
+        // One that isn't there is said at once.
+        let start = std::time::Instant::now();
+        assert!(rename_new(&from, &to).is_err() && start.elapsed().as_millis() < 500);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A file written over one that's there keeps that one's permissions, and has them while it's being written.
+    #[test]
+    fn a_file_written_over_another_keeps_its_permissions() {
+        let dir = std::env::temp_dir().join(format!("paginaut-beside-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("private.pdf");
+        let path = file.to_str().unwrap();
+        let put = |text: &'static str| move |t: &str| std::fs::write(t, text).map_err(|e| e.to_string());
+        write_beside(path, put("new")).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"new");
+        #[cfg(windows)]
+        {
+            let icacls = |of: &str, args: &[&str]| {
+                let o = std::process::Command::new("icacls").arg(of).args(args).output().unwrap();
+                assert!(o.status.success(), "icacls: {}", String::from_utf8_lossy(&o.stdout));
+                String::from_utf8_lossy(&o.stdout).replace(of, "")
+            };
+            let me = std::env::var("USERNAME").unwrap();
+            icacls(path, &["/inheritance:r", "/grant:r", &format!("{me}:F")]);
+            let before = icacls(path, &[]);
+            let mut during = String::new();
+            write_beside(path, |t| {
+                std::fs::write(t, "newer").map_err(|e| e.to_string())?;
+                during = icacls(t, &[]);
+                Ok(())
+            })
+            .unwrap();
+            let rights = |s: &str| s.split_whitespace().next().unwrap().to_string();
+            assert_eq!(std::fs::read(&file).unwrap(), b"newer");
+            assert_eq!(icacls(path, &[]), before, "the file's own permissions");
+            assert_eq!((rights(&during), during.matches(":(").count()), (rights(&before), 1), "while it's written");
+            // Another program is reading it: written into, and the permissions stay.
+            use std::os::windows::fs::OpenOptionsExt;
+            let reader = std::fs::OpenOptions::new().read(true).share_mode(3).open(&file).unwrap();
+            write_beside(path, put("newest")).unwrap();
+            drop(reader);
+            assert_eq!(std::fs::read(&file).unwrap(), b"newest");
+            assert_eq!(icacls(path, &[]), before);
+            icacls(path, &["/reset"]);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p: &str| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let mut during = 0;
+            write_beside(path, |t| {
+                during = mode(t);
+                std::fs::write(t, "newer").map_err(|e| e.to_string())
+            })
+            .unwrap();
+            assert_eq!((during, mode(path)), (0o600, 0o600));
+            let link = dir.join("link.pdf");
+            std::os::unix::fs::symlink(&file, &link).unwrap();
+            write_beside(link.to_str().unwrap(), put("through the link")).unwrap();
+            assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+            assert_eq!(std::fs::read(&file).unwrap(), b"through the link");
+            std::fs::remove_file(&link).unwrap();
+        }
+        // One that fails leaves the file, and nothing beside it.
+        let was = std::fs::read(&file).unwrap();
+        assert!(write_beside(path, |t| std::fs::write(t, "half").map_err(|e| e.to_string()).and(Err("no".into()))).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), was);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "nothing left beside it");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn paths_as_the_system_tells_them_apart() {
+        assert_eq!(path_key("/a/Report.docx") == path_key("/a/report.docx"), cfg!(any(windows, target_os = "macos")));
+    }
 
     fn range(s: usize, st: &str, p: &str, n: i32) -> mupdf::LabelRange {
         mupdf::LabelRange { s, st: st.into(), p: p.into(), n }

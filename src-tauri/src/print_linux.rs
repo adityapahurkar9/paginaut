@@ -14,6 +14,7 @@ use gtk::prelude::*;
 use serde::Deserialize;
 use std::cell::RefCell;
 use std::ffi::{c_char, c_int, c_void, CString};
+use std::sync::atomic::AtomicBool;
 
 #[allow(non_camel_case_types)]
 type gpointer = *mut c_void;
@@ -89,15 +90,21 @@ pub fn ask(window: &tauri::WebviewWindow, count: usize, current: usize) -> Optio
     }
 }
 
-/// The chosen pages (`chosen`: indices into `shown`) as a PDF at `file`.
-pub fn write(engine: &Engine, doc: DocId, shown: &[Shown], chosen: &[usize], file: &str) -> Result<(), String> {
+/// The chosen pages (`chosen`: indices into `shown`) as a PDF at `file`. Ends with "stopped" (and no file) once `stop` is set.
+pub fn write(engine: &Engine, doc: DocId, shown: &[Shown], chosen: &[usize], file: &str, stop: &AtomicBool) -> Result<(), String> {
     let pages: Vec<Shown> = chosen.iter().filter_map(|&i| shown.get(i).copied()).collect();
     let mut rot = vec![0; pages.iter().map(|s| s.page + 1).max().unwrap_or(0)];
     for s in &pages {
         rot[s.page] = s.rot;
     }
     let order: Vec<usize> = pages.iter().map(|s| s.page).collect();
-    engine.write_document(doc, &order, &rot, file, "pdf", "")
+    engine.write_document_until(doc, &order, &rot, file, "pdf", "", Some(stop))
+}
+
+/// Stopped before it was sent: the file and what the dialog chose go (on the window's thread).
+pub fn forget(file: &str) {
+    CHOSEN.with(|c| c.borrow_mut().take());
+    let _ = std::fs::remove_file(file);
 }
 
 type Done = Box<dyn FnOnce(Result<(), String>)>;

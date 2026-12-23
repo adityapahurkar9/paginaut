@@ -84,6 +84,7 @@ class PaginautPlugin(private val activity: Activity) : Plugin(activity) {
     this.webView = webView
     // Big files read in place last time: their links (and any one-visit copies) go.
     File(activity.cacheDir, "direct").deleteRecursively()
+    dropOldShares()
     // Brought back after Android ended the app: its first intent was taken back then (unless the page never got as
     // far: MainActivity.wasTaken), so what was open opens again instead (`restoring`).
     val sent = docUri(activity.intent)
@@ -920,16 +921,42 @@ class PaginautPlugin(private val activity: Activity) : Plugin(activity) {
     // A big file read in place is shared from where it is (its link isn't a file to hand on).
     val source = args.getString("source", null)
     val inPlace = synchronized(direct) { direct.containsKey(path) }
-    val uri = if (inPlace && source != null) Uri.parse(source) else try {
-      FileProvider.getUriForFile(activity, activity.packageName + ".fileprovider", file)
-    } catch (e: IllegalArgumentException) {
-      return invoke.reject("This file can't be shared.")
+    if (inPlace && source != null) return send(invoke, file.name, Uri.parse(source))
+    try {
+      return send(invoke, file.name, FileProvider.getUriForFile(activity, activity.packageName + ".fileprovider", file))
+    } catch (_: IllegalArgumentException) {
+      // Not one of the app's copies: a file read from where it is (found by the shelf in the phone's storage).
     }
-    val mime = mimeOf(file.name)
+    io.execute {
+      dropOldShares()
+      // A copy for the other app to read, in a folder of its own: that app may read it only when its message is sent,
+      // and another file of the same name shared meanwhile must not be at this one's address.
+      val dir = File(File(activity.cacheDir, "shared"), java.util.UUID.randomUUID().toString())
+      try {
+        dir.mkdirs()
+        val copy = File(dir, file.name)
+        file.copyTo(copy, true)
+        val uri = FileProvider.getUriForFile(activity, activity.packageName + ".fileprovider", copy)
+        activity.runOnUiThread { send(invoke, file.name, uri) }
+      } catch (_: Exception) {
+        dir.deleteRecursively()
+        invoke.reject("This file can't be shared: it couldn't be copied. Is there enough space on the phone?")
+      }
+    }
+  }
+
+  /** Copies made for sharing go once the apps they went to have had a day to read them. */
+  private fun dropOldShares() {
+    val old = System.currentTimeMillis() - 24 * 3_600_000L
+    File(activity.cacheDir, "shared").listFiles()?.forEach { if (it.lastModified() < old) it.deleteRecursively() }
+  }
+
+  /** Android's share sheet for a file another app can read at `uri`. */
+  private fun send(invoke: Invoke, name: String, uri: Uri) {
     val send = Intent(Intent.ACTION_SEND).apply {
-      type = mime
+      type = mimeOf(name)
       putExtra(Intent.EXTRA_STREAM, uri)
-      clipData = ClipData.newRawUri(file.name, uri)
+      clipData = ClipData.newRawUri(name, uri)
       addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
     }
     val chooser = Intent.createChooser(send, null)

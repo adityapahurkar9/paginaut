@@ -566,12 +566,13 @@ impl Document {
     }
 
     /// Writes the pages in `order` (turned by `rot`) with one of MuPDF's writers ("docx", "txt"…).
-    pub fn write_document(&self, path: &str, format: &str, options: &str, order: &[usize], rot: &[i32]) -> Result<()> {
+    /// Ends with "stopped", at the next page, once `stop` is set.
+    pub fn write_document(&self, path: &str, format: &str, options: &str, order: &[usize], rot: &[i32], stop: Option<&std::sync::atomic::AtomicBool>) -> Result<()> {
         let p = CString::new(path).map_err(|e| e.to_string())?;
         let (f, o) = (CString::new(format).map_err(|e| e.to_string())?, CString::new(options).map_err(|e| e.to_string())?);
         let (order, rot) = order_and_turns(order, rot);
         with_kind(self.1, |c| {
-            let rc = unsafe { fo_write_document(c, self.0, p.as_ptr(), f.as_ptr(), o.as_ptr(), order.as_ptr(), order.len() as c_int, rot.as_ptr()) };
+            let rc = unsafe { fo_write_document(c, self.0, p.as_ptr(), f.as_ptr(), o.as_ptr(), order.as_ptr(), order.len() as c_int, rot.as_ptr(), stop.map_or(std::ptr::null(), |s| s.as_ptr() as *const bool)) };
             if rc == 0 { Ok(()) } else { Err(last_error(c)) }
         })
     }

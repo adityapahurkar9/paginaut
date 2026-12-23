@@ -336,6 +336,51 @@ pub fn cancel(state: State<'_, AppState>, ids: Vec<u64>) {
 
 // ---------------------------------------------------------------- app
 
+/// The folder the person was in when they started Paginaut, where that isn't the one it runs in: an AppImage starts the
+/// program inside itself (its libraries are found from there, so it has to stay there). None: the ordinary case.
+#[cfg(desktop)]
+pub fn started_in() -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        let (inside, image) = (std::env::var_os("APPDIR")?, std::env::var_os("APPIMAGE")?);
+        if !std::env::current_dir().ok()?.starts_with(std::fs::canonicalize(&inside).ok()?) {
+            return None;
+        }
+        // Mounted, the AppImage says it (OWD). Unpacked to run (--appimage-extract-and-run), it doesn't, but waits as a
+        // process that's still there. What the shell says (PWD) comes last: a script that starts it in another folder
+        // doesn't change that.
+        let parent = || {
+            let mut pid = std::os::unix::process::parent_id();
+            for _ in 0..5 {
+                if std::fs::read_link(format!("/proc/{pid}/exe")).ok()? == std::path::Path::new(&image) {
+                    return std::fs::read_link(format!("/proc/{pid}/cwd")).ok();
+                }
+                let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+                pid = status.lines().find_map(|l| l.strip_prefix("PPid:"))?.trim().parse().ok()?;
+            }
+            None
+        };
+        std::env::var_os("OWD").map(Into::into).or_else(parent).or_else(|| std::env::var_os("PWD").map(Into::into)).filter(|d: &std::path::PathBuf| d.is_dir())
+    }
+    #[cfg(not(target_os = "linux"))]
+    None
+}
+
+/// Files named from the folder the person is in, where the app runs in another (`started_in`): started again, in the
+/// same process, with their whole paths. (A window that's open already is only told what this one was started with.)
+#[cfg(target_os = "linux")]
+pub fn whole_paths() {
+    let Some(dir) = started_in() else { return };
+    let given: Vec<_> = std::env::args_os().skip(1).collect();
+    let whole: Vec<_> = given.iter().map(|a| Some(dir.join(a)).filter(|p| p.is_file()).map_or_else(|| a.clone(), Into::into)).collect();
+    if whole != given {
+        if let Ok(exe) = std::env::current_exe() {
+            // Comes back only when it couldn't: then on as before.
+            let _ = std::os::unix::process::CommandExt::exec(std::process::Command::new(exe).args(whole));
+        }
+    }
+}
+
 #[cfg(desktop)]
 pub fn files_from_args(args: &[String], cwd: Option<&str>) -> Vec<String> {
     args.iter()

@@ -1,13 +1,13 @@
 // Markdown files: editing the source in the Markdown pane (right side), the pages following as you type, and
 // saving back to the .md file. (MuPDF lays Markdown out; the pages are made again from the text.)
 import { signal } from "@preact/signals";
-import { api } from "./api";
+import { api, type DocInfo } from "./api";
 import { adoptSaved, setSaveOverride } from "./pages";
 import { openPane, pane, togglePane } from "./panes";
 import { save as saveDialog } from "@tauri-apps/plugin-dialog";
-import { baseName, openFiles, showToast, tabs, type Tab } from "./store";
+import { baseName, isMarkdown, openFiles, showToast, tabs, type Tab } from "./store";
 
-export const isMarkdown = (path: string) => /\.(md|markdown)$/i.test(path);
+export { isMarkdown };
 
 /** The source being edited, per tab: the text now and as last saved, whether the file starts with a byte order
  *  mark (kept on saving), and for a file that isn't UTF-8 its encoding: such a file is read-only here. */
@@ -18,7 +18,12 @@ interface MdSource {
   showing: number;
   bom: boolean;
   encoding: string | null;
+  /** The text the pages were made from. */
+  shown: string;
+  /** The write to the file under way, or done. */
+  writing: Promise<unknown>;
 }
+const fresh = (c: MdCarried, shown: string): MdSource => ({ ...c, timer: 0, showing: 0, shown, writing: Promise.resolve() });
 const sources = new Map<string, MdSource>();
 
 /** A source as it travels with its tab to another window (windows.ts). */
@@ -33,7 +38,8 @@ export function packMdSource(tab: Tab): MdCarried | null {
 /** Takes up the source of a tab that came from another window: what was typed there and not yet saved comes
  *  along (read from disk again it would be lost, with the tab still marked as changed). */
 export function adoptMdSource(tab: Tab, c: MdCarried) {
-  sources.set(tab.key, { ...c, timer: 0, showing: 0 });
+  // (Which text the pages are from isn't known here: the saved one at least, or they're made again.)
+  sources.set(tab.key, fresh(c, c.saved));
   mdLoaded.value++;
   if (c.text !== c.saved) {
     tab.docChanged.value = true;
@@ -52,7 +58,7 @@ export async function loadMdSource(tab: Tab): Promise<boolean> {
   if (sources.has(tab.key)) return true;
   try {
     const f = await api.markdownRead(tab.path);
-    if (!sources.has(tab.key)) sources.set(tab.key, { text: f.text, saved: f.text, timer: 0, showing: 0, bom: f.bom, encoding: f.encoding });
+    if (!sources.has(tab.key)) sources.set(tab.key, fresh({ text: f.text, saved: f.text, bom: f.bom, encoding: f.encoding }, f.text));
     mdLoaded.value++;
     return true;
   } catch (e) {
@@ -82,38 +88,69 @@ export function mdInput(tab: Tab, text: string) {
   s.timer = window.setTimeout(() => void refresh(tab), 450);
 }
 
-async function refresh(tab: Tab) {
+/** Makes the pages again from the text. False: they couldn't be, or aren't of the latest text. */
+async function refresh(tab: Tab): Promise<boolean> {
   const s = sources.get(tab.key);
-  const old = tab.info.value;
-  if (!s || !old) return;
+  if (!s || !tab.info.value) return false;
+  clearTimeout(s.timer);
+  s.timer = 0;
   const n = ++s.showing;
+  // The tab was closed (or went to another window) while the pages were being made: nobody shows them.
+  const gone = () => sources.get(tab.key) !== s || !tabs.value.includes(tab);
+  const text = s.text;
+  let next: DocInfo | null = null;
   try {
-    const next = await api.markdownPreview(tab.path, s.text);
+    next = await api.markdownPreview(tab.path, text);
     // Typing on while this was made: a newer one is coming.
-    if (n !== s.showing) return void api.close(next.docId);
-    const page = tab.viewer?.viewState().page;
-    await adoptSaved(tab, next, page);
-    tab.docChanged.value = s.text !== s.saved;
-    void api.close(old.docId);
+    if (n === s.showing && !gone()) {
+      const old = tab.info.value;
+      await adoptSaved(tab, next, tab.viewer?.viewState().page);
+      if (!gone()) {
+        next = null;
+        void api.close(old.docId).catch(() => {});
+        s.shown = text;
+        tab.docChanged.value = s.text !== s.saved;
+        return s.text === text;
+      }
+      // (Gone in the last moment: the old document was closed with the tab, or is the other window's now.)
+    }
   } catch (e) {
-    showToast(`Couldn't show the Markdown: ${e}`, 4000);
+    if (!gone()) showToast(`Couldn't show the Markdown: ${e}`, 4000);
   }
+  // Made, and shown nowhere.
+  if (next) void api.close(next.docId).catch(() => {});
+  return false;
 }
 
-/** Saves the source to the .md file. */
+/** The pages show the latest text: for a PDF made of them. */
+async function upToDate(tab: Tab): Promise<boolean> {
+  const s = sources.get(tab.key);
+  // (Typing on meanwhile makes it start again.)
+  for (let i = 0; s && s.shown !== s.text && i < 5; i++) await refresh(tab);
+  return !s || s.shown === s.text;
+}
+
+/** Saves the source to the .md file. False when it couldn't be, or there's newer text by now that isn't in it. */
 export async function saveMarkdown(tab: Tab): Promise<boolean> {
   const s = sources.get(tab.key);
   if (!s || s.encoding) return true;
-  try {
-    await api.markdownSave(tab.path, s.text, s.bom);
-    s.saved = s.text;
-    tab.docChanged.value = false;
-    showToast(`Saved ${tab.name}`);
-    return true;
-  } catch (e) {
-    showToast(String(e), 5000);
-    return false;
-  }
+  // One write at a time, or an older text could be the last one written.
+  const write = s.writing.then(async () => {
+    const text = s.text;
+    if (text === s.saved) return true;
+    try {
+      await api.markdownSave(tab.path, text, s.bom);
+      s.saved = text;
+      tab.docChanged.value = s.text !== text;
+      showToast(`Saved ${tab.name}`);
+      return s.text === text;
+    } catch (e) {
+      showToast(String(e), 5000);
+      return false;
+    }
+  });
+  s.writing = write;
+  return write;
 }
 
 /** A file that isn't UTF-8 is read-only here: this writes its text as a new UTF-8 file and opens that to edit. */
@@ -145,9 +182,11 @@ tabs.subscribe((list) => {
   }
 });
 
-// Save (Ctrl+S, closing the tab) writes the .md file when its source was edited; Save as still makes a PDF.
+// Save (Ctrl+S, closing the tab) writes the .md file when its source was edited. Save a copy makes a PDF of the text as
+// it is now, and leaves the tab on the .md file, with what isn't saved in it still to save.
 setSaveOverride(async (tab, saveAs) => {
   const s = sources.get(tab.key);
-  if (saveAs || !s || s.encoding || s.text === s.saved) return null;
-  return saveMarkdown(tab);
+  if (!s || s.encoding) return null;
+  if (saveAs) return (await upToDate(tab)) ? null : false;
+  return s.text === s.saved ? null : saveMarkdown(tab);
 });

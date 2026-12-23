@@ -3,6 +3,7 @@
 import { useEffect, useState } from "preact/hooks";
 import { X } from "lucide-preact";
 import { docSigs } from "../dsc";
+import { foundText } from "../hits";
 import {
   applyRedactions, checkHits, clearMarks, findAll, markAll, PATTERNS, redactAreas, redactMarks, redactTab, refreshMarks, sanitize, stopRedact,
 } from "../redact";
@@ -18,10 +19,22 @@ export function RedactPane() {
   return <RedactBody key={tab.key} tab={tab} />;
 }
 
+interface Found {
+  /** What was looked for, and in which state of the document. */
+  of: string;
+  hits: Map<number, number[][]>;
+  count: number;
+  pages: number;
+  limited: boolean;
+  partial: boolean;
+  /** Matches that couldn't be checked, the pages they're on, and the check again. */
+  unchecked: { count: number; pages: number[]; again: () => void } | null;
+}
+
 function RedactBody({ tab }: { tab: Tab }) {
   const [query, setQuery] = useState("");
   const [regex, setRegex] = useState(false);
-  const [found, setFound] = useState<{ hits: Map<number, number[][]>; count: number; pages: number; limited: boolean; partial: boolean } | null>(null);
+  const [last, setFound] = useState<Found | null>(null);
   const [cover, setCover] = useState(false);
   const [color, setColor] = useState("#000000");
   const [labelOn, setLabelOn] = useState(false);
@@ -34,18 +47,34 @@ function RedactBody({ tab }: { tab: Tab }) {
   useEffect(() => {
     void refreshMarks(tab);
   }, [version]);
+  // What was found is for what's asked now, in the document as it is now: anything else must not be marked.
+  const asked = (needle: string, re: boolean) => JSON.stringify([tab.info.value?.docId, tab.historyVersion.value, re, needle]);
+  const found = last?.of === asked(query, regex) ? last : null;
   const marks = redactMarks.value;
   const signed = docSigs(tab).value?.some((s) => s.signed);
 
   const find = async (needle: string, re: boolean, matchCase: boolean, check?: (text: string) => boolean) => {
-    if (!needle.trim()) return;
+    if (!needle.trim() || busy) return;
     setError("");
+    setFound(null);
     setBusy("Finding…");
+    // (Changed while it was looking: the answer is to a question nobody asks any more, and isn't shown.)
+    const of = asked(needle, re);
+    const sum = (m: Map<number, number[][]>) => [...m.values()].reduce((n, l) => n + l.length, 0);
     try {
       const r = await findAll(tab, needle, re, matchCase);
-      const hits = check ? await checkHits(tab, r.hits, check) : r.hits;
-      const count = [...hits.values()].reduce((n, l) => n + l.length, 0);
-      setFound({ hits, count, pages: hits.size, limited: r.limited, partial: r.partial });
+      const { hits, unchecked } = check ? await checkHits(tab, r.hits, check) : { hits: r.hits, unchecked: new Map<number, number[][]>() };
+      const order = tab.edits.value?.order;
+      setFound({
+        of, hits, count: sum(hits), pages: hits.size, limited: r.limited, partial: r.partial,
+        unchecked: unchecked.size
+          ? {
+              count: sum(unchecked),
+              pages: [...unchecked.keys()].map((p) => (order ? order.indexOf(p) : p) + 1).sort((a, b) => a - b),
+              again: () => void find(needle, re, matchCase, check),
+            }
+          : null,
+      });
     } catch (e) {
       setError(String(e));
       setFound(null);
@@ -180,8 +209,8 @@ function RedactBody({ tab }: { tab: Tab }) {
         </div>
         {found && (
           <div class="ps-line">
-            <span class="hint" style={{ flex: 1 }}>
-              {found.count ? `${found.count} found on ${found.pages} ${found.pages === 1 ? "page" : "pages"}${found.limited ? " (stopped at the limit)" : ""}${found.partial ? " — some pages couldn't be searched with this pattern" : ""}` : "Nothing found."}
+            <span class={found.limited || found.partial ? "rd-warn" : "hint"} style={{ flex: 1 }}>
+              {foundText({ ...found, unchecked: !!found.unchecked })}
             </span>
             {found.count > 0 && (
               <button class="btn pri sm" disabled={!!busy} onClick={() => void markFound()}>
@@ -189,6 +218,16 @@ function RedactBody({ tab }: { tab: Tab }) {
               </button>
             )}
           </div>
+        )}
+        {found?.unchecked && (
+          <span class="rd-warn">
+            {found.unchecked.count === 1 ? "1 possible match" : `${found.unchecked.count} possible matches`} couldn't be checked, on{" "}
+            {found.unchecked.pages.length === 1 ? "page" : "pages"} {found.unchecked.pages.slice(0, 12).join(", ")}
+            {found.unchecked.pages.length > 12 ? "…" : ""}: look there yourself, or{" "}
+            <button class="linkish" disabled={!!busy} onClick={found.unchecked.again}>
+              check again
+            </button>
+          </span>
         )}
       </section>
 

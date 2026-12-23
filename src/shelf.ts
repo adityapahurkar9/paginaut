@@ -62,7 +62,7 @@ export async function addFolder() {
   const dir = await open({ directory: true, title: "Add a folder to the shelf" });
   if (typeof dir !== "string") return;
   const now = await foldersNow();
-  if (now.some((f) => f.toLowerCase() === dir.toLowerCase())) return;
+  if (now.some((f) => samePath(f, dir))) return;
   setFolders([...now, dir]);
 }
 

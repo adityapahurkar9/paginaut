@@ -120,12 +120,15 @@ export function openPalette() {
 
 // Read and Book modes search the reflowed text; the page view searches the pages.
 
-let flowTimer = 0;
+/** Each tab's wait for a pause in typing. */
+const flowTimers = new WeakMap<Tab, number>();
 export function runSearch(tab: Tab, query: string) {
   const view = tab.reflowView;
+  clearTimeout(flowTimers.get(tab));
   if (!view) return S.runSearch(tab, query, S.reveal, (e) => showToast(String(e)));
-  clearTimeout(flowTimer);
-  flowTimer = window.setTimeout(() => {
+  const timer = window.setTimeout(() => {
+    // Another view by now (Read to Book, or back to the pages): looked for in that one.
+    if (tab.reflowView !== view) return runSearch(tab, query);
     const { hits, error, limited } = searchFlow(view.flow, query, S.searchOpts.value);
     // Start at the first match after where you're reading.
     const here = view.currentBlock();
@@ -135,6 +138,7 @@ export function runSearch(tab: Tab, query: string) {
     view.setHits(hits, hits[active] ?? null);
     if (active >= 0) view.showHit(hits[active]);
   }, 140);
+  flowTimers.set(tab, timer);
 }
 
 export function stepSearch(dir: 1 | -1) {
@@ -154,6 +158,7 @@ export function closeFind() {
   const tab = activeTab.value;
   if (tab) {
     S.clearSearch(tab);
+    clearTimeout(flowTimers.get(tab));
     tab.flowSearch.value = null;
     tab.reflowView?.setHits([], null);
   }

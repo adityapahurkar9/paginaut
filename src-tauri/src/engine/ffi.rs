@@ -122,6 +122,7 @@ extern "C" {
         order: *const c_int,
         count: c_int,
         rot: *const c_int,
+        stop: *const bool,
     ) -> c_int;
     pub fn fo_pdf_insert_pages(c: *mut fo_ctx, d: *mut fo_doc, src: *mut fo_doc, pages: *const c_int, count: c_int, fit: *const c_float) -> c_int;
     pub fn fo_pdf_new(c: *mut fo_ctx) -> *mut fo_doc;

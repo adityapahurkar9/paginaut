@@ -205,6 +205,11 @@ fn main() {
     let x = engine.open(&out).unwrap();
     let ps = engine.page_sizes(x.doc_id).unwrap();
     check("extract", x.page_count == 3 && ps[0][0] > ps[0][1] && ps[2] == [300.0, 300.0], format!("{} pages, {} bytes, sizes {:?}", x.page_count, sizes[0], ps));
+    // Two parts with one name: refused before anything is written (the second would replace the first).
+    let twice = format!("{tmp}/twice.pdf");
+    let same = if cfg!(windows) { format!("{tmp}/TWICE.pdf") } else { twice.clone() };
+    let e = engine.save_parts(info.doc_id, vec![Part { pages: vec![0], path: twice.clone() }, Part { pages: vec![1], path: same }], rot.clone());
+    check("parts with one name refused", e.is_err() && !std::path::Path::new(&twice).exists(), format!("{e:?}"));
     check("document left as it was", engine.doc(info.doc_id).unwrap().page_count() == blank.first + 1, String::new());
     engine.close(x.doc_id);
     engine.close(info.doc_id);

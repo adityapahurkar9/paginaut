@@ -2,7 +2,7 @@
 //! Microsoft Office and LibreOffice do what they do best when they're here (Word reads PDFs into editable
 //! documents; LibreOffice turns pages into editable slides); Paginaut's own writers cover the rest.
 
-use crate::engine::{free_path, DocId, Engine, Part};
+use crate::engine::{can_stand_in, free_path, take_place, DocId, Engine, Part};
 use crate::office::Office;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -85,7 +85,7 @@ fn temp_pdf(engine: &Engine, r: &Request) -> Result<PathBuf, String> {
 /// Puts `data` at `path`, over a file that's there, which a failure leaves as it was: it's written whole under a name of
 /// its own first and then takes the file's place. Where that can't be done (no new files allowed in the folder, a name
 /// too long to add to, a file another program holds), it's written into the file itself.
-fn replace_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
+pub(crate) fn replace_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
     if path.symlink_metadata().is_err() {
         // Nothing there: half a picture isn't left behind either.
         return std::fs::write(path, data).inspect_err(|_| drop(std::fs::remove_file(path)));
@@ -97,25 +97,31 @@ fn replace_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
     // A short name: the file's own can be as long as names get.
     let dir = path.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
     let tmp = free_path(&dir, &format!("paginaut-{}", std::process::id()), "tmp");
-    let Ok(mut new) = std::fs::File::create(&tmp) else { return overwrite(path, data) };
+    let mut make = std::fs::OpenOptions::new();
+    make.write(true).create_new(true);
+    // Until it's in place it has the folder's permissions, which can let more people read it than the file's own do.
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::share_mode(&mut make, 0);
+    let Ok(mut new) = make.open(&tmp) else { return overwrite(path, data) };
     let stands_in = new.metadata().is_ok_and(|m| can_stand_in(&m, &old)) && std::fs::set_permissions(&tmp, old.permissions()).is_ok();
     // Failing here (a full disk), the file there hasn't been touched: it isn't tried on that one next.
-    let res = std::io::Write::write_all(&mut new, data).and_then(|_| new.sync_all());
+    let res = std::io::Write::write_all(&mut new, data).and_then(|_| flushed(new.sync_all()));
     drop(new);
-    let res = res.and_then(|_| if stands_in && std::fs::rename(&tmp, path).is_ok() { Ok(()) } else { overwrite(path, data) });
+    let res = res.and_then(|_| if stands_in && take_place(&tmp, path) { Ok(()) } else { overwrite(path, data) });
     let _ = std::fs::remove_file(&tmp);
     res
 }
 
-/// A new file can take the old one's place: it has the same owner, and the old one no second name (a hard link).
-#[cfg(unix)]
-fn can_stand_in(new: &std::fs::Metadata, old: &std::fs::Metadata) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    new.uid() == old.uid() && new.gid() == old.gid() && old.nlink() == 1
-}
-#[cfg(not(unix))]
-fn can_stand_in(_: &std::fs::Metadata, _: &std::fs::Metadata) -> bool {
-    true
+/// What came of flushing a file to its drive. Some network and virtual drives can't: what was written is there all the
+/// same, and only the drive's own errors count.
+fn flushed(res: std::io::Result<()>) -> std::io::Result<()> {
+    match res {
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::Unsupported | std::io::ErrorKind::InvalidInput) => Ok(()),
+        // "Incorrect function", "The request is not supported".
+        #[cfg(windows)]
+        Err(e) if matches!(e.raw_os_error(), Some(1 | 50)) => Ok(()),
+        res => res,
+    }
 }
 
 /// Writes `data` into the file at `path`, and puts back what was in it if that fails partway.
@@ -201,7 +207,7 @@ pub fn run(engine: &Engine, office: &Office, r: &Request, cancel: &AtomicBool, p
                 return Err("No tables were found on these pages. (Scanned pages need Tools › OCR first.)".into());
             }
             let refs: Vec<(String, &crate::engine::table::Table)> = found.iter().map(|(n, t)| (n.clone(), t)).collect();
-            std::fs::write(&out, crate::engine::table::workbook(&refs)).map_err(|e| format!("Couldn't write {}: {e}", r.out))?;
+            replace_file(&out, &crate::engine::table::workbook(&refs)).map_err(|e| format!("Couldn't write {}: {e}", r.out))?;
             let n = found.len();
             done("Paginaut", format!("{n} {} found, a sheet each.", if n == 1 { "table" } else { "tables" }))
         }
@@ -247,9 +253,8 @@ pub fn run(engine: &Engine, office: &Office, r: &Request, cancel: &AtomicBool, p
             if r.format == "tiff" {
                 // Written beside the chosen name and put there when whole: stopped or failed partway, nothing is
                 // left, and a file that was there is still there.
-                let part = PathBuf::from(format!("{}.paginaut-tmp", r.out));
-                let res = (|| -> Result<(), String> {
-                    let mut tiff = crate::tiff::Tiff::create(&part)?;
+                crate::engine::write_beside(&r.out, |part| {
+                    let mut tiff = crate::tiff::Tiff::create(Path::new(part))?;
                     for (k, &page) in r.order.iter().enumerate() {
                         if stopped() {
                             return Err("stopped".into());
@@ -257,11 +262,8 @@ pub fn run(engine: &Engine, office: &Office, r: &Request, cancel: &AtomicBool, p
                         progress(k, r.order.len());
                         tiff.add_pnm(&d.page_image(page, rot(page), "pnm", dpi)?, dpi)?;
                     }
-                    tiff.finish()?;
-                    std::fs::rename(&part, &out).or_else(|_| std::fs::copy(&part, &out).map(drop)).map_err(|e| format!("Couldn't write {}: {e}", r.out))
-                })();
-                let _ = std::fs::remove_file(&part);
-                res?;
+                    tiff.finish().map(drop)
+                })?;
                 return done("Paginaut", String::new());
             }
             let stem = stem_of(&out);
@@ -317,6 +319,22 @@ mod tests {
         std::fs::write(folder.join("kept"), b"kept").unwrap();
         assert!(super::replace_file(&folder, b"new").is_err());
         assert_eq!(std::fs::read(folder.join("kept")).unwrap(), b"kept");
+        // Its own permissions stay: here, only the one who runs this may read it, whatever the folder's say.
+        #[cfg(windows)]
+        {
+            let icacls = |args: &[&str]| {
+                let o = std::process::Command::new("icacls").arg(&file).args(args).output().unwrap();
+                assert!(o.status.success(), "icacls: {}", String::from_utf8_lossy(&o.stdout));
+                String::from_utf8_lossy(&o.stdout).into_owned()
+            };
+            let me = std::env::var("USERNAME").unwrap();
+            icacls(&["/inheritance:r", "/grant:r", &format!("{me}:F")]);
+            let before = icacls(&[]);
+            super::replace_file(&file, b"new").unwrap();
+            assert_eq!(std::fs::read(&file).unwrap(), b"new");
+            assert_eq!(icacls(&[]), before, "the file's own permissions");
+            icacls(&["/reset"]);
+        }
         #[cfg(windows)]
         {
             let set = |on: bool| {
@@ -365,5 +383,37 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Some network and virtual drives can't flush a file: what was written is there all the same. A disk that turns
+    /// out to be full, or gone, is another matter.
+    #[test]
+    fn a_drive_that_cannot_flush() {
+        use std::io::{Error, ErrorKind};
+        assert!(super::flushed(Ok(())).is_ok());
+        assert!(super::flushed(Err(ErrorKind::Unsupported.into())).is_ok());
+        assert!(super::flushed(Err(ErrorKind::InvalidInput.into())).is_ok());
+        assert!(super::flushed(Err(ErrorKind::StorageFull.into())).is_err());
+        #[cfg(windows)]
+        {
+            // "Incorrect function", "The request is not supported", "The parameter is incorrect".
+            for code in [1, 50, 87] {
+                assert!(super::flushed(Err(Error::from_raw_os_error(code))).is_ok(), "{code}");
+            }
+            // The network name went away, the disk is full, an error of the device.
+            for code in [64, 112, 1117] {
+                assert!(super::flushed(Err(Error::from_raw_os_error(code))).is_err(), "{code}");
+            }
+        }
+        #[cfg(unix)]
+        {
+            // EINVAL, EOPNOTSUPP; ENOSPC, EIO.
+            for code in [22, 95] {
+                assert!(super::flushed(Err(Error::from_raw_os_error(code))).is_ok(), "{code}");
+            }
+            for code in [28, 5] {
+                assert!(super::flushed(Err(Error::from_raw_os_error(code))).is_err(), "{code}");
+            }
+        }
     }
 }

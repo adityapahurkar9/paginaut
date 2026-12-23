@@ -183,7 +183,7 @@ impl Office {
         let meta = std::fs::metadata(path).map_err(|e| format!("Couldn't open {}: {e}", file_name(path)))?;
         let stamp = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis());
         std::fs::create_dir_all(&self.cache).map_err(|e| e.to_string())?;
-        let key = fnv(&format!("{}|{}|{stamp}|{which}", path.to_lowercase(), meta.len()));
+        let key = fnv(&format!("{}|{}|{stamp}|{which}", crate::engine::path_key(path), meta.len()));
         let pdf = self.cache.join(format!("{key:016x}.pdf"));
         let name = engine_name(which, app);
         if !pdf.is_file() {
@@ -207,7 +207,7 @@ impl Office {
             if pdf.is_file() {
                 let _ = std::fs::remove_file(&part);
             } else {
-                std::fs::rename(&part, &pdf).map_err(|e| e.to_string())?;
+                crate::engine::rename_new(&part, &pdf).map_err(|e| e.to_string())?;
             }
         }
         Ok(Some(Converted { from: path.to_string(), engine: which.into(), engine_name: name, pdf: pdf.to_string_lossy().into_owned() }))

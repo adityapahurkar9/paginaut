@@ -12,10 +12,54 @@ const LOGGED = new Set([
   "update_install", "font_add", "skin_set",
 ]);
 
+/** Commands that change the open document `doc`. */
+const CHANGES = new Set([
+  "insert_pages", "insert_blank", "insert_from_open", "page_size", "stamp_pages", "remove_stamps", "set_outline", "set_page_labels", "set_properties",
+  "picture_edit", "edit_text", "redact_mark", "redact_clear", "redact_apply", "sanitize", "attachment_add", "attachment_remove", "annot_edit",
+  "widget_set", "widget_toggle", "doc_undo", "form_reset", "ocr_run", "ocr_remove",
+]);
+/** Changes on their way, per document, and the documents that take none now (being saved: see holdChanges). */
+const underWay = new Map<number, Set<Promise<unknown>>>();
+const held = new Map<number, number>();
+
+/**
+ * From now on the document takes no changes (they fail, saying why), until the function this gives back is called. A
+ * change made while the file is being written wouldn't be in it, and would be taken for saved, or land on another page
+ * when the save moved pages. Resolves once the changes already on their way are in.
+ */
+export async function holdChanges(doc: number): Promise<() => void> {
+  held.set(doc, (held.get(doc) ?? 0) + 1);
+  await Promise.allSettled(underWay.get(doc) ?? []);
+  // What they lead to in the app (an undo step, pages shown) comes right after them.
+  await new Promise((r) => setTimeout(r));
+  let done = false;
+  return () => {
+    if (done) return;
+    done = true;
+    const n = held.get(doc)! - 1;
+    if (n) held.set(doc, n);
+    else held.delete(doc);
+  };
+}
+
 function invoke<T>(cmd: string, args?: InvokeArgs): Promise<T> {
+  const doc = CHANGES.has(cmd) ? (args as { doc?: number } | undefined)?.doc : undefined;
+  if (doc !== undefined && held.has(doc)) return Promise.reject("the file is being saved. Try again when that's done.");
   const p = call<T>(cmd, args);
+  if (doc !== undefined) {
+    const set = underWay.get(doc) ?? underWay.set(doc, new Set()).get(doc)!;
+    set.add(p);
+    const gone = () => {
+      set.delete(p);
+      if (!set.size && underWay.get(doc) === set) underWay.delete(doc);
+    };
+    p.then(gone, gone);
+  }
   return LOGGED.has(cmd) ? p.catch((e) => { logFailure(cmd, e); throw e; }) : p;
 }
+
+/** How a print goes: this many pages chosen, a page drawn, all handed to the printer (Linux: too late to stop). */
+export type PrintEvent = { kind: "started"; total: number } | { kind: "page"; done: number } | { kind: "sending" };
 
 export type Quad = [number, number, number, number, number, number, number, number];
 
@@ -393,6 +437,8 @@ export type OcrEvent =
 export interface EngineSearchOptions {
   matchCase: boolean;
   regex: boolean;
+  /** Only matches that are whole words (in any script). */
+  wholeWord?: boolean;
   snippets: boolean;
   /** Page to start from; results near it arrive first. */
   start: number;
@@ -648,8 +694,8 @@ export const api = {
   openPath: (path: string) => invoke<void>("open_path", { path }),
   /** Windows' print dialog, then the pages (file index and extra turn, as shown); `current` indexes `pages`. */
   /** Resolves with the pages printed, or null when the dialog was cancelled. */
-  print: (doc: number, name: string, pages: { page: number; rot: number }[], current: number, onEvent: (e: { kind: "started"; total: number } | { kind: "page"; done: number }) => void) => {
-    const ch = new Channel<{ kind: "started"; total: number } | { kind: "page"; done: number }>();
+  print: (doc: number, name: string, pages: { page: number; rot: number }[], current: number, onEvent: (e: PrintEvent) => void) => {
+    const ch = new Channel<PrintEvent>();
     ch.onmessage = onEvent;
     return invoke<number | null>("print_doc", { doc, name, pages, current, onEvent: ch });
   },

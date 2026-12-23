@@ -167,6 +167,38 @@ trailer <</Root 1 0 R/Size 9/Info<</Title(Secret title)/Author(Someone)>>>>
     check("only recognized text removed", n == 1 && d.ocr_layer_pages().unwrap() == 0 && !t.contains("Read by") && t.contains("Hidden words") && t.contains("Seen text"), t);
     engine.close(info.doc_id);
 
+    // Whole words, in any script; and a match that runs over a line's end is one match.
+    let p = format!("{tmp}/words.html");
+    std::fs::write(
+        &p,
+        "<html><meta charset=utf-8><body><p>caf\u{e9} caf\u{e9}ine d\u{e9}caf\u{e9} (Caf\u{e9})</p><p>\u{43a}\u{43e}\u{442} \u{43a}\u{43e}\u{442}\u{44b}</p><p>la la cola la la</p><p>cat cats (cat)</p><p>one<br>two</p></body></html>",
+    )
+    .unwrap();
+    let info = engine.open(&p).unwrap();
+    let count = |needle: &str, opts: SearchOptions| -> (usize, usize) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let n = Arc::new((AtomicUsize::new(0), AtomicUsize::new(0)));
+        let n2 = n.clone();
+        engine
+            .search(info.doc_id, needle.to_string(), opts, sid.fetch_add(1, Ordering::Relaxed) as u64, move |_, h| {
+                n2.0.fetch_add(h.quads.len(), Ordering::Relaxed);
+                n2.1.fetch_add(h.quads.iter().map(|q| q.len() / 8).sum::<usize>(), Ordering::Relaxed);
+            }, |_, _| {}, move |_| {
+                let _ = tx.send(());
+            })
+            .unwrap();
+        rx.recv().unwrap();
+        (n.0.load(Ordering::Relaxed), n.1.load(Ordering::Relaxed))
+    };
+    // (As search.ts sends it: engineSearch.)
+    let edge = "(?:\\b|(?![0-9A-Za-z_]))";
+    let whole = |q: &str, match_case: bool| count(&format!("{edge}(?:{q}){edge}"), SearchOptions { match_case, regex: true, whole_word: true, ..Default::default() }).0;
+    let got = [whole("caf\u{e9}", false), whole("caf\u{e9}", true), whole("\u{43a}\u{43e}\u{442}", true), whole("la la", false), whole("cat|cats", false), whole("caf", false)];
+    check("whole words in any script", got == [2, 1, 1, 2, 3, 0], format!("{got:?}"));
+    let two = count("one two", SearchOptions::default());
+    check("a match over two lines is one", two == (1, 2), format!("{two:?} (matches, boxes)"));
+    engine.close(info.doc_id);
+
     println!("{}", if failures == 0 { "ALL PASSED".to_string() } else { format!("{failures} FAILED") });
     std::process::exit(failures);
 }

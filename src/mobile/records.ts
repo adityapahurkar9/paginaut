@@ -97,15 +97,18 @@ export const recordById = (id: string) => records.value.find((r) => r.id === id)
 
 /**
  * The record for a file just opened, decided on what matches: the same contents; or (an edited
- * file: signed, annotated) the same link or the same name, with the same number of pages and the
- * same title. A name alone never is: "scan.pdf" is a thousand different files.
+ * file: signed, annotated) the same link, with the same number of pages; or, when the contents of
+ * one of them aren't known, the same name, number of pages and title. A name alone never is: "scan.pdf" is a thousand different files.
  */
 export function findRecord(f: { fp: string; uri: string; name: string; pages: number; title: string }): ReadRecord | undefined {
+  // Both contents known, and different, from different places: two files, however alike their names ("scan.pdf", five
+  // pages, no title) are.
   const list = records.value;
+  const other = (r: ReadRecord) => !!r.fp && !!f.fp && r.fp !== f.fp;
   return (
     (f.fp ? list.find((r) => r.fp === f.fp) : undefined) ??
     list.find((r) => r.pages === f.pages && r.uris.includes(f.uri)) ??
-    list.find((r) => r.pages === f.pages && r.name === f.name && r.title === f.title)
+    list.find((r) => r.pages === f.pages && r.name === f.name && r.title === f.title && !other(r))
   );
 }
 

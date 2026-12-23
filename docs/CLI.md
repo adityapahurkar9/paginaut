@@ -11,7 +11,8 @@
   leave the part ticked. On the installer's command line, `/CLI` includes the tool and `/NOCLI` leaves it out (for
   example `Paginaut_x.y.z_x64-setup.exe /S /NOCLI`). Uninstalling removes both the file and the PATH entry.
 - **Linux (.deb):** installs `/usr/bin/paginaut-cli`.
-- **Linux (AppImage):** run `./Paginaut_x.y.z_amd64.AppImage --cli <command> …`.
+- **Linux (AppImage):** run `./Paginaut_x.y.z_amd64.AppImage --cli <command> …`. Relative paths are read from the
+  folder you run it in.
 
 `paginaut --cli <command> …` (Windows: `paginaut.exe --cli …`) is the same thing. On Windows, `paginaut-cli.exe` is
 there because `paginaut.exe` is a window program: Windows doesn't wait for it in a terminal, so the prompt would come
@@ -46,14 +47,18 @@ Options:
 - `--json`: prints a single JSON object to standard output.
 - `-o` / `--output`: where to write. An existing file there is replaced.
 
-An option a command doesn't use is an error (exit 2), so a mistyped or misplaced option never goes unnoticed.
+An option a command doesn't use is an error (exit 2), so a mistyped or misplaced option never goes unnoticed. So is an
+option with nothing given for it (`--pages ""`, or `--parts "1-3;;5"`), except an empty `--password`.
 
 `protect`, `unlock`, `compress` and `repair` take PDFs only. Convert other files first. Changing a protected file's
 protection (`protect`, `unlock`, `read-only`) needs its permissions (owner) password as `--password`. A file that
 only restricts printing or changes, with no open password, needs it too.
 
 `render -o page.png` writes one page to that file (give `--pages` with one page). Any other `-o` is a folder for
-numbered pictures.
+numbered pictures. A page asked for twice gets a picture of its own each time (`report-002.png` and `report-002 (2).png`). `--dpi` is
+36 to 1200 for `render` and 36 to 600 for `convert`.
+
+`pages` can give a page more than once (`--pages 3,3,2`); each is then a page of its own, turned or changed apart.
 
 `convert` uses Microsoft Office or LibreOffice when either is installed, the same way the app does. Without them,
 it uses Paginaut's own writers.
@@ -82,3 +87,7 @@ JSON isn't fixed.
 Output paths in the JSON are always absolute. `text --json` puts the text in a `text` field. `render`, `split` and
 `convert` list the files they wrote in `files`. `info --json` includes `allowed`, which shows what the file's
 protection permits (`print`, `copy`, `comment`, `pages`, `edit`).
+
+`pages` is how many pages the written file has. When a damaged file's pages couldn't all be read, `pagesLost` says how
+many were left out (the terminal's text says so too). If a file being written over itself can't be replaced, that's exit 1,
+and the message names the copy that was kept beside it.

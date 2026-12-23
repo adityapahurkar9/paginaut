@@ -11,6 +11,117 @@ from the "Report a problem" form (labels bug and from-app), with only the parts 
 
 ## Open
 
+### Fourth review: the fixes in the sections below (2026-12-23; fixed the same day, not released yet)
+
+- [x] A text box opened while the file is saved lands on the wrong page when that save removes or moves pages; an
+      existing comment being edited likewise. Seen in the app: typed on "Page 2.", written on "Page 3."
+      (src/pages.ts, adoptSaved: a draft's page isn't carried over to the new order)
+      Fixed: what's typed during a save waits until the file is written, moves along with its page, and goes in then; a
+      comment is found again by its place and text. A box still being typed in stays open (drafts.ts, hold and moved;
+      annots.ts, draftbox.ts; unit-test.mjs, app-test.mjs)
+- [x] Text in a form field is wiped when the field is left while the file is saved; only a passing message. Seen in the
+      app (src/forms.ts, setNow)
+      Fixed: it stays in the field and goes into the form after the save; the caret stays in the field too (forms.ts,
+      setLater, keepTyped; app-test.mjs)
+- [x] Split into files: the answer to "replace these?" still counts after pages change, and other files get replaced
+      without being asked about (src/ui/PagesUI.tsx, SplitDialogInner)
+      Fixed: every existing file is looked up at each click, and one that wasn't named yet is asked about first
+      (names.ts, notAsked; unit-test.mjs, app-test.mjs)
+- [x] OCR: a large word in the middle of a row of small ones is read before or after the whole row ("99 Only per month").
+      Seen by running xy_order (engine/ocr.rs)
+      Fixed: a tall piece is set aside only when the rest really are lines above each other (unit test in ocr.rs)
+- [x] Redact says "Nothing found." without saying that some pages couldn't be searched, or that it stopped at the limit
+      (src/ui/RedactPane.tsx)
+      Fixed: both are said with nothing found too, as a warning (hits.ts, foundText; unit-test.mjs)
+- [x] Edit text doesn't ask again after the file is signed again in the same tab (src/textedit.ts, mayChange)
+      Fixed: the answer counts for the signatures the file had then; a new one is asked about (sigtext.ts, asksFor;
+      unit-test.mjs, app-test.mjs)
+- [x] Edit text doesn't ask while the signatures are still being checked, or when the check fails (src/textedit.ts)
+      Fixed: it waits for the check, and asks when the check fails (dsc.ts, signaturesOf; app-test.mjs)
+- [x] Android: sharing a second outside file takes away the first one's copy, or puts another file of the same name in its
+      place, before the other app has read it (PaginautPlugin.kt, share). Not tried on a phone
+      Fixed: each share has a folder of its own, removed after a day. Compiled, still not tried on a phone
+- [x] Older: a file replaced by a save or export gets its folder's permissions, not its own (engine/mod.rs, write_beside)
+      Fixed: the new file has the old one's permissions from before anything is written into it, and a link stays a link
+      (engine/mod.rs, same_permissions, take_place; unit test there)
+
+Run after these fixes: Windows: Rust unit tests 75, unit-test.mjs 34, cli-test.mjs 11, every engine suite, app-test.mjs 60.
+Linux (WSL): Rust unit tests 75, the sigpages, edit, select, redact and insert suites, cli-test.mjs 11. Android: the Kotlin
+code compiles; not run on a phone.
+
+### Found while trying the fixes below in the app (2026-12-23; fixed the same day, not released yet)
+
+- [x] After an undo, what's added next can be broken, and is saved that way. Edit text, Ctrl+Z, edit again: "3. Read b" is
+      drawn as "3 F B E  C" and can't be read back. A picture added again after its undo leaves an empty space, and the
+      text of a comment (tried with Hindi and Russian letters in it) comes out as other letters. Undo takes the font or
+      picture out of the document, but MuPDF goes on remembering that it was added (doc->resources), so the next edit
+      points at something that isn't there. In 0.9.19, and likely in every release with these tools. Seen in the engine
+      (outline-links.pdf), not yet tried in the app. (src-tauri/native/paginaut.c, fo_pdf_undo; MuPDF's pdf-resources.c)
+      Fixed: what undo takes out of the document is forgotten there too, so the next edit adds its font or picture
+      afresh (paginaut.c, forget_gone, abandon_step; edit_test)
+- [x] Edit text: a word longer than its paragraph was wide was cut off, without a message. The heading "Introduction"
+      changed to "IntroductionFIRST" (outline-links.pdf) was saved as "IntroductionF".
+      Fixed: it's drawn past the old edge (MuPDF clipped the text to its box), moved sideways if it would leave the page,
+      and refused with a message, the text kept in its box, when a word is wider than the page. Text that wraps can still
+      lie over what's below the paragraph, as before (paginaut.c, fo_edit_text, keep_on_page; edit_test)
+- [x] A PDF signed with Paginaut showed "At least one signature is invalid" as soon as a comment, or a second signature, was
+      added to it, though the signature allows that. Since 0.9.12. MuPDF notes "locks these fields:" with an empty list in
+      every signature it makes, and that was taken for a lock.
+      Fixed: only that empty list counts as no lock; a lock that names fields, or that can't be made out, still does
+      (paginaut.c, locks_fields; sigpages_test and dsc_test). A signature that locks the form still turns invalid
+
+- [x] An e-book made from a PDF (pdf2htmlEX) now and then opened in its plain form instead of with its pages drawn as they
+      are; about 1 time in 15 when the computer is busy. Windows (a virus scan, the search index) had the new file
+      open just when it was renamed. In every release with these. The same could fail an Office conversion, a download, or saving the settings.
+      Fixed: tried again for up to three seconds wherever a new file is renamed (engine/mod.rs, rename_new). Run: 3 of 40
+      failed before, none of 40 after
+- [x] The PDF/A check could read the type of a property in the file's metadata wrong ("open choice of …"), by how the
+      compiler orders a call's arguments. Seen as a warning when compiling for Android; no wrong result was seen
+      (paginaut.c, pa_norm_type)
+
+After the fixes in this section and the Codex ones: unit tests on Windows (73) and Linux, the page's (28), cli-test
+(11, both systems), all engine suites on Windows, five of them on Linux, and tools/app-test.mjs in the built app on Windows. For
+Android the engine compiles and the page builds; the Kotlin isn't compiled and nothing was run on a phone.
+
+### Third review: the fixes in the next section (2026-12-23; fixed the same day, not released yet)
+
+Done another way than the rounds before, which each closed the case found and left its neighbours: a test that fails
+first, then a rule that covers the kind. The check after a signature lists what may differ and warns for the rest; typed
+text belongs to its tab, not to the box on the page.
+
+After these: the unit tests pass on Windows (65) and Linux (66), and the page's own twelve; so do the eleven engine suites,
+pdfa_keep_test and dsc_test (five files) on Windows, and sigpages_test and edit_test on Linux (dsc_test is for Windows).
+The typed text and the signature bar were tried in the built app on Windows only. For Android, the engine was checked to
+compile and the page to build; nothing was run there.
+
+The check for pages changed after a signature (paginaut.c; about 30 more files in sigpages_test, 16 failed before)
+
+- [x] It could still be got around: a page's /Parent pointed elsewhere; a page with /Kids; a branch's /Count; a drawing
+      also listed as a page; a font added for a drawing, pattern or Type 3 letter to pick up; other encryption settings; an
+      object that sets off a repair once the page is shown; a colour profile added to the document.
+      Fixed: "same" is only said for a file that reads one way: a page tree as it should be, the same protection, nothing
+      that sets off a repair, and a list of the entries that may change (catalog_may_change, page_not_drawn)
+- [x] A drawing with over 1000 layers always got a warning. The pages are walked first, which sets the limit
+- [x] A change was missed when MuPDF's own check gave up. Whether anything was added is now told from the file's length
+- [x] Details and the bar said what the pages show was unaltered, though comments and form entries aren't compared. They
+      now say it's the pages' own content, and that a comment can cover what's on a page (src/sigtext.ts)
+
+Typed text (src/drafts.ts, src/draftbox.ts; tools/app-test.mjs runs these in the app, tools/unit-test.mjs the rules)
+
+- [x] Text that couldn't be put into the page was lost, or could be written in the wrong place: when a second paragraph was
+      opened, its page scrolled away, the tab moved to another window, or a close was cancelled at the second question.
+      Fixed: the tab keeps it. The box comes back with its page, a paragraph is found again before it's written, and a tab
+      with such text doesn't move
+- [x] Words typed in a text box while it was being written were lost. It takes none until that's done
+- [x] Save stopped without saying the file wasn't saved, also for an edit in another tab. It says so and why, and only its
+      own tab counts
+- [x] Saving rotations by itself closed a paragraph being typed. It waits
+
+Exporting a picture over an existing file (src-tauri/src/convert.rs)
+
+- [x] On Windows the file lost its own permissions and took the folder's. Windows' own ReplaceFile keeps them
+- [x] It failed on drives that can't flush a file, though the picture was written. Only real errors of the drive count
+
 ### Review of the fixes below (2026-12-23; fixed the same day, not released yet)
 
 The fixes in the next section, reviewed in turn. After these: the unit tests pass on Windows and Linux (65 each), as do
@@ -126,16 +237,20 @@ Decided: a warning
 
 Found while fixing these
 
-- [ ] Edit text on a signed file breaks its signatures outright, with no word beforehand: MuPDF won't add to a file
+- [x] Edit text on a signed file breaks its signatures outright, with no word beforehand: MuPDF won't add to a file
       after text was taken out, so Save writes it afresh and the signed bytes are gone (they then show as invalid).
       Redact warns of this; Edit text doesn't. The code's own note that a signed file is only ever added to isn't true
       here. (src/textedit.ts; src-tauri/src/engine/mod.rs, save_with, afresh)
-- [ ] A PDF of more than about 200 MB can't be signed: "compression bomb detected". The file is read whole with a guard
+      Fixed: Edit text and Add picture ask first, once per document: "Change a signed file?" (src/textedit.ts,
+      mayChange; app-test). Tried in the app
+- [x] A PDF of more than about 200 MB can't be signed: "compression bomb detected". The file is read whole with a guard
       meant for packed data. Run: dsc_test on scan-300.pdf (254 MB). (native/paginaut.c, signer_digest, fz_read_all)
-- [ ] Edit text cuts off a word wider than the paragraph's box: "SAVEDBYCTRLS" added to the heading "Page 1" is saved as
+      Fixed: the file is read in pieces, with no such guard (signer_digest). Run: dsc_test signs scan-300.pdf (254 MB)
+- [x] Edit text cuts off a word wider than the paragraph's box: "SAVEDBYCTRLS" added to the heading "Page 1" is saved as
       "SAVED". Run. (engine edit_text, laid out in the paragraph's own width)
+      Fixed with "a word longer than its paragraph was wide", in the first section above
 
-### Code review by Codex, 0.9.19 and Android 0.6.10 (found 2026-12-18; 02 and 06 fixed)
+### Code review by Codex, 0.9.19 and Android 0.6.10 (found 2026-12-18; fixed 2026-12-23, not released yet)
 
 Codex reviewed ac540f7 and reproduced 31 of these with the released Linux AppImage, the frontend in headless Chromium
 with Tauri commands faked, or the TypeScript in Node; 4 (12, 26, 27, 31) were traced in the source only. Its full report,
@@ -151,113 +266,166 @@ Files lost or overwritten
       loop: files.push before std::fs::write). Remove only files this run created; write under a temporary name and
       rename
       Fixed 2026-12-23: see the review of the fixes, above
-- [ ] 07 · Saving to another file deletes "<input>.paginaut-tmp" beside the input, which can be a copy kept after an
+- [x] 07 · Saving to another file deletes "<input>.paginaut-tmp" beside the input, which can be a copy kept after an
       earlier failed save. tmp is named from the input and removed after every save, also when nothing was written
       there (src-tauri/src/engine/mod.rs, save_with: tmp, and remove_file(&tmp) after open_saved). Remove it only
       when this save made it; unique names
-- [ ] 14 · Converting to Markdown that then fails (the .md can't be written) has already written its pictures over
+      Fixed 2026-12-23: a name of its own for each save, and only a file this save made is removed (engine/mod.rs,
+      beside; save_test)
+- [x] 14 · Converting to Markdown that then fails (the .md can't be written) has already written its pictures over
       existing ones in <name>_files/ (src-tauri/src/markdown.rs: pictures first, the .md last). Stage all, then put
       in place
-- [ ] 08 · Split by bookmarks can give two parts one file name (bookmarks "A", "A", "A (2)": both later parts are
+      Fixed 2026-12-23: the pictures are written beside the old ones and put in place only when the .md is written; a
+      failure puts the old ones back (markdown.rs, Pictures)
+- [x] 08 · Split by bookmarks can give two parts one file name (bookmarks "A", "A", "A (2)": both later parts are
       "<name> - A (2).pdf"), and the second write replaces the first (src/ui/PagesUI.tsx, the names for parts;
       engine save_parts). Keep counting up until the name is unused among the parts too; the engine refuses
       duplicate paths before writing anything
-- [ ] 30 · Converting a page twice to Excel (--pages 1,1) makes two sheets both called "Page 1", which Excel refuses
+      Fixed 2026-12-23: names are counted up until none of the parts has them (src/names.ts), and the engine refuses
+      two parts with one name before writing anything (insert_test, unit-test)
+- [x] 30 · Converting a page twice to Excel (--pages 1,1) makes two sheets both called "Page 1", which Excel refuses
       (src-tauri/src/convert.rs, sheet names). Unique names, case ignored, after trimming to 31 characters
+      Fixed 2026-12-23: sheet names are unique, case ignored, after trimming (cli-test)
 
 Edits saved or lost without asking
 
-- [ ] 01 · "Save rotations automatically" can save a deletion: rotate, then delete a page within 1.2 s, and the timer
+- [x] 01 · "Save rotations automatically" can save a deletion: rotate, then delete a page within 1.2 s, and the timer
       (set when only rotations were unsaved) saves everything and clears Undo. Nothing cancels it, and it doesn't check
       again when it fires (src/pages.ts, maybeAutoSave). Cancel it on any other edit and check onlyRotations again
       when it fires
+      Fixed 2026-12-23: any other edit cancels it, and when it fires it saves only if rotations are still all there is
+      (pages.ts, onlyTurned). Tried in the app (app-test)
 - [x] 02 · Ctrl+W while typing in a form field closes the tab without asking: the unsaved check runs before the
       field's write (widget_set) has finished (src/store.ts close; src/main.tsx; src/forms.ts). Wait for pending
       field and editor writes first, on closing a tab and a window
       Fixed 2026-12-23: see the review of the fixes, above
-- [ ] 03 · Edits made while a PDF save runs are lost: when the save finishes, the tab takes the saved state (pages
+- [x] 03 · Edits made while a PDF save runs are lost: when the save finishes, the tab takes the saved state (pages
       as they were when the save began), is marked clean and Undo is cleared (src/pages.ts save; src/main.tsx).
       Block edits while saving, or keep the ones made since
-- [ ] 04 · Markdown typed while it saves is marked saved: on completion the editor's current text becomes s.saved,
+      Fixed 2026-12-23: changes already on their way are waited for, and while the file is written the document takes
+      none and says why (api.ts, holdChanges; pages.ts, whileSaving). Tried in the app (app-test)
+- [x] 04 · Markdown typed while it saves is marked saved: on completion the editor's current text becomes s.saved,
       not the text that was written (src/markdown.ts; src/ui/MarkdownPane.tsx). Keep the string sent and compare
-- [ ] 05 · Markdown: Save a copy as PDF within 450 ms of typing writes the preview from before the last edits, then the
+      Fixed 2026-12-23: the text that was written is what counts as saved, and saves of one file go one after another
+      (markdown.ts, saveMarkdown). Tried in the app only without typing on during the save
+- [x] 05 · Markdown: Save a copy as PDF within 450 ms of typing writes the preview from before the last edits, then the
       tab takes the PDF's path and is marked clean, so the .md edits are never saved (src/ui/Toolbar.tsx;
       src/markdown.ts; src/pages.ts). Build the PDF from the current text; the .md tab stays as it was, unsaved
       (one counter of edits, checked when a save finishes, would also do for 03 and 04)
+      Fixed 2026-12-23: the pages are made from the text as it is now first, and the tab stays on the .md, unsaved.
+      Tried in the app (app-test)
 
 Wrong results reported as success
 
-- [ ] 09 · Redact: after a Find, changing the words without finding again leaves Mark all on, and it marks the old
+- [x] 09 · Redact: after a Find, changing the words without finding again leaves Mark all on, and it marks the old
       matches (src/ui/RedactPane.tsx; src/redact.ts). Clear results when the query or options change
-- [ ] 19 · Redact: the Aadhaar preset says "Nothing found" when a page couldn't be checked (area_texts failed and is
+      Fixed 2026-12-23: what was found belongs to the words, options and document it was found for; anything else takes
+      Mark all away. Tried in the app (app-test)
+- [x] 19 · Redact: the Aadhaar preset says "Nothing found" when a page couldn't be checked (area_texts failed and is
       read as no text; src/redact.ts). Say which pages couldn't be checked, with a retry
-- [ ] 11 · CLI repair reports the pages asked for, not the ones saved: broken.pdf reported 1,000 pages for a file of
+      Fixed 2026-12-23: it says how many possible matches couldn't be checked and on which pages, with "check again".
+      Not seen in the app
+- [x] 11 · CLI repair reports the pages asked for, not the ones saved: broken.pdf reported 1,000 pages for a file of
       756. cli.rs save ignores the DocInfo save_with returns and prints order.len() (src-tauri/src/cli.rs, save).
       Report the saved count and say how many were lost
-- [ ] 12 · CLI: an in-place save (repair abc.pdf -o abc.pdf) whose copy back over the file fails returns Ok with
+      Fixed 2026-12-23: `pages` is what was saved, and `pagesLost` how many were left out (cli.rs; cli-test)
+- [x] 12 · CLI: an in-place save (repair abc.pdf -o abc.pdf) whose copy back over the file fails returns Ok with
       not_saved set, and the CLI reports it saved (same place; the desktop checks not_saved). Exit nonzero and name
       the kept copy
-- [ ] 10 · Office conversion cache key lowercases the path (src-tauri/src/office/mod.rs, convert), so on Linux
+      Fixed 2026-12-23: exit 1, and the message names the copy that was kept (cli.rs and its unit test)
+- [x] 10 · Office conversion cache key lowercases the path (src-tauri/src/office/mod.rs, convert), so on Linux
       Report.docx and report.docx of the same size and time share one PDF. Lowercase only on Windows (and macOS)
-- [ ] 16 · CLI: an empty --pages "" copies every page, and split --parts ";" succeeds with no files (cli.rs page_list
+      Fixed 2026-12-23: lowercased only where the file system ignores case (office/mod.rs)
+- [x] 16 · CLI: an empty --pages "" copies every page, and split --parts ";" succeeds with no files (cli.rs page_list
       and split). Refuse empty selections with exit 2
-- [ ] 29 · CLI merge with a locked file gives exit 1 "failed" with the internal PASSWORD: / WRONG_PASSWORD: text,
+      Fixed 2026-12-23: an option with nothing given for it is exit 2 (cli-test)
+- [x] 29 · CLI merge with a locked file gives exit 1 "failed" with the internal PASSWORD: / WRONG_PASSWORD: text,
       not exit 3 "password" as docs/CLI.md says (cli.rs merge). Map it as open does
-- [ ] 28 · CLI render reports the DPI asked for, not the one used: the engine uses at least 36 (--dpi 12 gives
+      Fixed 2026-12-23: exit 3 "password", naming the file (cli-test)
+- [x] 28 · CLI render reports the DPI asked for, not the one used: the engine uses at least 36 (--dpi 12 gives
       36 dpi), and convert caps at 600 where render doesn't (cli.rs; engine page_image; convert.rs). Same limits,
       or report the DPI used
-- [ ] 32 · CLI render --pages 2,2 lists one file twice (named by page number; the second write replaces the first).
+      Fixed 2026-12-23: --dpi outside 36 to 1200 (render) or 36 to 600 (convert) is refused (cli-test)
+- [x] 32 · CLI render --pages 2,2 lists one file twice (named by page number; the second write replaces the first).
       Number repeats apart, or refuse them
-- [ ] 15 · Repeating a page (pages --pages 3,3,2) makes the copies one page object, so rotating one rotates both
+      Fixed 2026-12-23: the second picture is "name-002 (2).png" (cli-test)
+- [x] 15 · Repeating a page (pages --pages 3,3,2) makes the copies one page object, so rotating one rotates both
       (native/paginaut.c rearrange). Copy the page dictionary for each repeat
+      Fixed 2026-12-23: each repeat is a page of its own (paginaut.c, rearrange; cli-test)
 
 Hangs, leaks and stale state
 
-- [ ] 13 · Read and Book: a regular expression that can match nothing (^) hangs Find in a block starting with an
+- [x] 13 · Read and Book: a regular expression that can match nothing (^) hangs Find in a block starting with an
       emoji. On an empty match lastIndex goes up by one, into the emoji's surrogate pair, and with the u flag the
       same empty match comes back forever (src/reflow/find.ts, searchFlow). Step a whole code point
-- [ ] 22 · Read and Book: Whole word finds nothing in "café", "東京" or "привет": \b only knows ASCII letters, even
+      Fixed 2026-12-23: an empty match steps a whole character on (src/words.ts, unit-test)
+- [x] 22 · Read and Book: Whole word finds nothing in "café", "東京" or "привет": \b only knows ASCII letters, even
       with u (src/reflow/find.ts). Check boundaries with \p{L}\p{N} or Intl.Segmenter
-- [ ] 20 · Find counts deleted pages and goes through pages in the file's order, not the order shown, before saving
+      Fixed 2026-12-23: words are letters, marks and digits of any script, in Read and Book, on the page and in Redact
+      alike (src/words.ts; paginaut.c, whole_word; redact_test, unit-test). A match that runs over two lines is now one
+      hit, not two
+- [x] 20 · Find counts deleted pages and goes through pages in the file's order, not the order shown, before saving
       (src/search.ts; Viewer.ts). Map shown pages to the file's and skip removed ones
-- [ ] 21 · Find: a new query with no matches leaves the old highlight on the page (src/search.ts;
+      Fixed 2026-12-23: find goes by the pages shown, in their order, also when they change during a search
+      (src/hits.ts, src/search.ts; unit-test). Tried in the app (app-test)
+- [x] 21 · Find: a new query with no matches leaves the old highlight on the page (src/search.ts;
       src/ui/Overlays.tsx). Clear highlights when the query changes and on zero hits
-- [ ] 33 · Read mode: closing Find within 140 ms of typing still highlights and jumps afterwards (src/actions.ts, the
+      Fixed 2026-12-23: highlights go when the words change and when nothing is found. Tried in the app (app-test)
+- [x] 33 · Read mode: closing Find within 140 ms of typing still highlights and jumps afterwards (src/actions.ts, the
       delayed search isn't cancelled). Cancel the timer on close
-- [ ] 18 · Split by file size: deleting a page after the plan is made leaves the plan for the old pages ("pages NaN,
+      Fixed 2026-12-23: closing Find cancels it, for each tab (actions.ts). Not tried in the app
+- [x] 18 · Split by file size: deleting a page after the plan is made leaves the plan for the old pages ("pages NaN,
       1-2"; the save gets null as a page) (src/ui/PagesUI.tsx). Drop the plan when the pages change
-- [ ] 23 · Compare: closing it while a document is still opening leaves that document open in the engine
+      Fixed 2026-12-23: the plan belongs to the pages it was made for, and is made again when they change; a late
+      answer is dropped. Not tried in the app
+- [x] 23 · Compare: closing it while a document is still opening leaves that document open in the engine
       (src/compare.ts). Check the comparison is still current when each open returns, and close it if not
-- [ ] 24 · Markdown: a preview that finishes after its tab was closed is never closed, and the old one is closed
+      Fixed 2026-12-23: a document that opens after the comparison was closed is closed (compare.ts, openSide). Not
+      tried in the app
+- [x] 24 · Markdown: a preview that finishes after its tab was closed is never closed, and the old one is closed
       twice (src/markdown.ts). Check the tab still wants it; close it otherwise
-- [ ] 34 · A tab with deleted pages moved to another window shows the old page count: attachTab sets pageCount from
+      Fixed 2026-12-23: a preview nobody wants any more is closed when it arrives, and each only once (markdown.ts).
+      Not tried in the app
+- [x] 34 · A tab with deleted pages moved to another window shows the old page count: attachTab sets pageCount from
       info, not from the order (src/windows.ts). Use d.edits.order.length
-- [ ] 35 · Recent: reopening a file keeps its first "opened" time, so Home shows the old age. rememberFile puts
+      Fixed 2026-12-23: the count is the order's (windows.ts). Tried in the app (app-test)
+- [x] 35 · Recent: reopening a file keeps its first "opened" time, so Home shows the old age. rememberFile puts
       opened: Date.now() before ...prev, which overwrites it (src/store.ts). Set opened after, on a real open only
+      Fixed 2026-12-23: set when the document has opened, over the old one (store.ts). Not tried in the app
 
 Linux
 
-- [ ] 17 · AppImage CLI: relative paths are read from inside the AppImage (its launcher changes to usr/), so
+- [x] 17 · AppImage CLI: relative paths are read from inside the AppImage (its launcher changes to usr/), so
       "info abc.pdf" isn't found and "-o out.pdf" is written inside it. Tested with --appimage-extract-and-run on
       Debian 13 (src-tauri/src/main.rs; docs/CLI.md, LINUX.md). Keep the caller's folder (OWD, which the AppImage
       runtime sets) before reading paths
-- [ ] 27 · Print: Stop does nothing while the PDF to print is being made, and the job still reaches the printer
+      Fixed 2026-12-23: paths are read from the folder the command was given in: OWD, else the AppImage's own process,
+      else PWD (app.rs, started_in; also files opened from a terminal, whole_paths). Run on Ubuntu with the 0.9.19
+      AppImage unpacked and the new program in it: `info abc.pdf` and `-o out.pdf` work, the old program fails. A whole
+      new AppImage hasn't been built yet
+- [x] 27 · Print: Stop does nothing while the PDF to print is being made, and the job still reaches the printer
       (src-tauri/src/print_linux.rs doesn't read PRINT_STOP). Check it before sending; source only
-- [ ] 31 · Shelf: Book.epub and book.epub in one folder show as one, and the folder picker refuses a folder that
+      Fixed 2026-12-23: Stop is looked at while the pages are made and right before sending; once it's sent the bar
+      says "Sending to the printer…" and has no Stop (print_linux.rs, PrintBar.tsx). No printer to try it with
+- [x] 31 · Shelf: Book.epub and book.epub in one folder show as one, and the folder picker refuses a folder that
       differs only by case (src-tauri/src/shelf.rs lowercases paths; src/shelf.ts). Compare by case on Linux
+      Fixed 2026-12-23: paths are compared with case on Linux (shelf.rs, shelf.ts)
 
 Android
 
-- [ ] 25 · Two different files both named scan.pdf (same page count, no title) share one reading record (bookmarks,
+- [x] 25 · Two different files both named scan.pdf (same page count, no title) share one reading record (bookmarks,
       place), even with different fingerprints and locations (src/mobile/records.ts). Don't fall back to name when
       the fingerprints disagree
-- [ ] 26 · Share fails ("This file can't be shared") for a file found by the all-files shelf: it's a file:// path,
+      Fixed 2026-12-23: a name only counts when the fingerprints don't disagree (records.ts, findRecord; unit-test)
+- [x] 26 · Share fails ("This file can't be shared") for a file found by the all-files shelf: it's a file:// path,
       and FileProvider only covers the app's own folders (PaginautPlugin.kt; res/xml/file_paths.xml). Share a copy
       from the cache. Source only; try on a phone
+      Fixed 2026-12-23: a file from outside the app's folders is shared as a copy from the cache, removed later
+      (PaginautPlugin.kt, file_paths.xml). Not compiled and not tried on a phone yet
 
-### Windows (0.9.19; reported 2026-12-17; not worked on yet)
+### Windows (0.9.19; reported 2026-12-17; fixed 2026-12-23, not released yet)
 
-- [ ] After recognizing text (OCR), selecting text on the page selects something other than the text under the
+- [x] After recognizing text (OCR), selecting text on the page selects something other than the text under the
       cursor. Seen on an image-only flyer (a textile company's poster: two columns of feature lines in a box, a row
       of fabric tiles below, a contact strip at the bottom): pressing on "Cotton" in the first line of the left
       column selected a large block from there across the right column and down through the fabric tiles and the
@@ -267,6 +435,14 @@ Android
       line, or whole blocks; reading order across columns), how the text layer places them (src/ocr.ts,
       src-tauri/src/engine/ocr.rs), and whether text written as invisible (render mode 3) gets the right size
       and position in the page's text layer
+      Fixed 2026-12-23, three causes: the frame and the photos were written into the page as "words" of one huge space
+      (Tesseract reports them so), which also scrambled the order of the lines (ocr.rs, is_word, xy_order); MuPDF picks
+      the nearest letter without looking at lines or columns, wrong on ordinary text too; and a selection across the
+      page ran in that order. The nearest line is looked for first now, in the same column (paginaut.c, nearest_line).
+      A flyer made like the one described: of 728 drags over single lines 476 went wrong before (416 on its ordinary
+      text), none now, also in a file saved with the old layer's blanks left out (select_test); tried in the app. A
+      page recognized and saved by an older version selects right too, but keeps its scrambled order until its text is
+      recognized again. The reporter's own file wasn't there to try
 
 ### Windows (0.9.15; reported 2026-11-25; fixed the same day, not released; not tried in the running app yet)
 

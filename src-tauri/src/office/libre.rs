@@ -306,7 +306,7 @@ pub fn install(dir: &Path, work: &Path, profile: &Path, cancel: &AtomicBool, pro
         return Err("The download didn't match the checksum the Document Foundation publishes; nothing was installed. Try again.".into());
     }
     let _ = std::fs::remove_file(&msi);
-    std::fs::rename(&part, &msi).map_err(|e| e.to_string())?;
+    crate::engine::rename_new(&part, &msi).map_err(|e| e.to_string())?;
     if cancel.load(Ordering::Acquire) {
         let _ = std::fs::remove_file(&msi);
         return Err("stopped".into());
@@ -331,7 +331,7 @@ pub fn set_up(msi: &Path, version: &str, sha256: &str, dir: &Path, profile: &Pat
     let info = PackInfo { version: version.to_string(), sha256: sha256.to_string() };
     std::fs::write(staging.join(PACK_INFO), serde_json::to_vec(&info).unwrap()).map_err(|e| e.to_string())?;
     let _ = std::fs::remove_dir_all(dir);
-    std::fs::rename(&staging, dir).map_err(|e| format!("Couldn't finish setting up LibreOffice: {e}"))?;
+    crate::engine::rename_new(&staging, dir).map_err(|e| format!("Couldn't finish setting up LibreOffice: {e}"))?;
 
     // The first start builds LibreOffice's profile (several seconds): do it now rather than on the first file.
     progress(Stage::Preparing, 0, 0);

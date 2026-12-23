@@ -264,6 +264,8 @@ fn clear_temp() {
 
 #[cfg(desktop)]
 fn run_desktop() {
+    #[cfg(target_os = "linux")]
+    app::whole_paths();
     #[cfg(windows)]
     migrate_from_folio();
     let engine = engine::Engine::new(worker_count(), store_bytes()).expect("MuPDF failed to start");

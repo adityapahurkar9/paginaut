@@ -11,14 +11,16 @@ export function PrintBar() {
     <div class={`speechbar printbar ${speaking.value ? "above" : ""}`} role="status">
       <Printer size={15} strokeWidth={1.7} />
       <span class="pb-text">
-        Printing page {Math.min(p.done + 1, p.total)} of {p.total}
+        {p.sent ? "Sending to the printer…" : `Printing page ${Math.min(p.done + 1, p.total)} of ${p.total}`}
       </span>
       <span class="rf-bar pb-bar">
-        <span style={{ width: `${Math.round((p.done / p.total) * 100)}%` }} />
+        <span style={{ width: `${p.sent ? 100 : Math.round((p.done / p.total) * 100)}%` }} />
       </span>
-      <button class="linkish" onClick={stopPrinting}>
-        Stop
-      </button>
+      {!p.sent && (
+        <button class="linkish" onClick={stopPrinting}>
+          Stop
+        </button>
+      )}
     </div>
   );
 }

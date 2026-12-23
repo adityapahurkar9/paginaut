@@ -45,6 +45,7 @@ Options
   --password P       The password that opens the file
   --json             One JSON object on standard output, for scripts and AI agents
   -o, --output       Where to write (an existing file there is replaced)
+  --dpi N            36 to 1200 (render) or 36 to 600 (convert). Default: 150
   -h, --help         This help;  --version  Paginaut's version
 An option a command doesn't use is an error (exit 2), never ignored.
 
@@ -142,6 +143,14 @@ impl Args {
             }
         }
         let command = if files.is_empty() { String::new() } else { files.remove(0) };
+        // An AppImage's program doesn't start in the folder the person is in: their file names are read from there.
+        if let Some(dir) = crate::app::started_in() {
+            let from = |p: &str| dir.join(p).to_string_lossy().into_owned();
+            files = files.iter().map(|f| from(f)).collect();
+            if let Some(o) = opts.get_mut("--output").filter(|o| !o.trim().is_empty()) {
+                *o = from(o);
+            }
+        }
         Ok(Args { command, files, opts, flags })
     }
     /// Refuses the command when an option given isn't one it uses (silently ignoring one would do the wrong thing).
@@ -153,6 +162,13 @@ impl Args {
         for o in given {
             if !own.contains(&o) && !COMMON.contains(&o) {
                 return Err(usage(format!("{} doesn't take {o}. See paginaut-cli --help", self.command)));
+            }
+        }
+        // Given but empty (a script's variable with nothing in it): never taken as "all pages" or "no password".
+        // (--password itself may be: the password of a file that has none.)
+        for (o, v) in &self.opts {
+            if v.trim().is_empty() && *o != "--password" {
+                return Err(usage(format!("{o} is empty: give it a value, or leave it out")));
             }
         }
         Ok(())
@@ -180,11 +196,11 @@ impl Args {
             Some(v) => v.parse().ok().filter(|n: &f32| n.is_finite()).ok_or_else(|| usage(format!("{key} needs a number (got {v})"))),
         }
     }
-    /// `--dpi` for pictures: 10 to 1200.
-    fn dpi(&self) -> Result<f32, Fail> {
+    /// `--dpi` for pictures: from 36 to what the command can make (the engine would quietly use the nearest).
+    fn dpi(&self, max: f32) -> Result<f32, Fail> {
         let dpi = self.number("--dpi", 150.0)?;
-        if !(10.0..=1200.0).contains(&dpi) {
-            return Err(usage("--dpi must be between 10 and 1200"));
+        if !(36.0..=max).contains(&dpi) {
+            return Err(usage(format!("--dpi must be between 36 and {max} for {}", self.command)));
         }
         Ok(dpi)
     }
@@ -197,7 +213,7 @@ fn absolute(p: &str) -> String {
 /// Page numbers (1-based, as people count) to document indices: "1-3,5,8-", "-4", "all".
 fn page_list(spec: Option<&str>, count: usize) -> Result<Vec<usize>, Fail> {
     let spec = spec.unwrap_or("all").trim();
-    if spec.eq_ignore_ascii_case("all") || spec.is_empty() {
+    if spec.eq_ignore_ascii_case("all") {
         return Ok((0..count).collect());
     }
     let bad = || usage(format!("--pages: can't read \"{spec}\" (like 1-3,5,8-; the file has {count} pages)"));
@@ -251,6 +267,30 @@ fn open(engine: &Engine, path: &str, password: Option<&str>) -> Result<DocInfo, 
     engine.unlock(info.doc_id, pw)?.ok_or_else(|| Fail { code: 3, kind: "password", msg: format!("That isn't the password of {path}") })
 }
 
+/// The pages of the PDF just written at `out`, read from it: a damaged file can have lost some on the way.
+fn pages_in(engine: &Engine, out: &str, password: Option<&str>) -> Option<usize> {
+    engine.peek(out, password).ok().filter(|p| !p.locked).map(|p| p.pages)
+}
+
+/// What was saved at `out`: `pages` of the `asked` pages (fewer when some couldn't be read, which is said).
+fn saved(out: &str, pages: usize, asked: usize) -> Done {
+    let mut json = json!({ "output": out, "pages": pages, "bytes": size(out) });
+    let mut text = format!("Saved {out} ({})", pages_word(pages));
+    if let Some(lost) = asked.checked_sub(pages).filter(|&n| n > 0) {
+        json["pagesLost"] = json!(lost);
+        text = format!("{text}\nThe file is damaged: {} of {asked} couldn't be read and {} left out", pages_word(lost), if lost == 1 { "was" } else { "were" });
+    }
+    Done { json, text }
+}
+
+/// A save over the file itself that couldn't replace it: everything is in a copy beside it, and that's a failure.
+fn not_replaced(out: &str, why: Option<&str>, kept: &str) -> Result<(), Fail> {
+    match why {
+        None => Ok(()),
+        Some(_) => Err(failed(format!("{out} couldn't be replaced (another program may be using it), and is as it was. The new file is kept beside it: {kept}"))),
+    }
+}
+
 fn pages_word(n: usize) -> String {
     format!("{n} page{}", if n == 1 { "" } else { "s" })
 }
@@ -277,13 +317,17 @@ fn save(engine: &Engine, info: &DocInfo, order: Vec<usize>, rot: Vec<i32>, out: 
     if opts.protect.is_some() && !engine.security(info.doc_id)?.owner {
         return Err(needs_owner());
     }
+    let asked = order.len();
     if !info.is_pdf {
         // Other formats: the pages drawn into a new PDF.
-        engine.save_parts(info.doc_id, vec![Part { pages: order.clone(), path: out.to_string() }], rot)?;
-    } else {
-        engine.save_with(info.doc_id, order.clone(), rot, Some(out.to_string()), opts)?;
+        engine.save_parts(info.doc_id, vec![Part { pages: order, path: out.to_string() }], rot)?;
+        return Ok(saved(out, pages_in(engine, out, None).unwrap_or(asked), asked));
     }
-    Ok(Done { json: json!({ "output": out, "pages": order.len(), "bytes": size(out) }), text: format!("Saved {out} ({})", pages_word(order.len())) })
+    let now = engine.save_with(info.doc_id, order, rot, Some(out.to_string()), opts)?;
+    if now.not_saved.is_some() {
+        not_replaced(out, now.not_saved.as_deref(), &engine.doc(info.doc_id)?.file())?;
+    }
+    Ok(saved(out, now.page_count, asked))
 }
 
 fn perms_json(perms: i32, protected: bool) -> Value {
@@ -388,7 +432,7 @@ fn run(engine: &Arc<Engine>, a: &Args) -> Result<Done, Fail> {
         "render" => {
             let info = open(engine, a.file()?, pw)?;
             let order = page_list(a.get("--pages"), info.page_count)?;
-            let dpi = a.dpi()?;
+            let dpi = a.dpi(1200.0)?;
             let out = a.output()?;
             let ext = Path::new(&out).extension().map(|e| e.to_string_lossy().to_ascii_lowercase());
             let picture = |e: &str| match e {
@@ -423,8 +467,13 @@ fn run(engine: &Arc<Engine>, a: &Args) -> Result<Done, Fail> {
             let digits = info.page_count.to_string().len().max(3);
             for &i in &order {
                 let bytes = d.page_image(i, 0, format, dpi)?;
-                let path = if single { out.clone() } else { Path::new(&out).join(format!("{}-{:0digits$}.{format}", stem(&info.path), i + 1)).to_string_lossy().into_owned() };
-                std::fs::write(&path, bytes).map_err(|e| failed(format!("Couldn't write {path}: {e}")))?;
+                let name = format!("{}-{:0digits$}", stem(&info.path), i + 1);
+                // A page asked for twice is two pictures.
+                let path = (1..)
+                    .map(|n| if single { out.clone() } else { Path::new(&out).join(if n == 1 { format!("{name}.{format}") } else { format!("{name} ({n}).{format}") }).to_string_lossy().into_owned() })
+                    .find(|p| !files.contains(p))
+                    .unwrap_or_default();
+                crate::convert::replace_file(Path::new(&path), &bytes).map_err(|e| failed(format!("Couldn't write {path}: {e}")))?;
                 files.push(path);
             }
             let text = files.join("\n");
@@ -441,7 +490,17 @@ fn run(engine: &Arc<Engine>, a: &Args) -> Result<Done, Fail> {
             }
             let out = a.output()?;
             let sources = a.files.iter().map(|f| InsertSource { path: absolute(f), pages: None, password: pw.map(String::from) }).collect();
-            let pages = engine.merge(sources, None, !a.has("--no-bookmarks"), &out)?;
+            let pages = engine.merge(sources, None, !a.has("--no-bookmarks"), &out).map_err(|e| {
+                // The engine's way of asking for one (the app shows its password box).
+                let locked = |msg: String| Fail { code: 3, kind: "password", msg };
+                if let Some(f) = e.strip_prefix("PASSWORD:") {
+                    locked(format!("{f} needs a password to open: add --password <password>"))
+                } else if let Some(f) = e.strip_prefix("WRONG_PASSWORD:") {
+                    locked(format!("That isn't the password of {f}"))
+                } else {
+                    failed(e)
+                }
+            })?;
             Ok(Done { json: json!({ "output": out, "pages": pages, "bytes": size(&out) }), text: format!("Saved {out} ({} from {} files)", pages_word(pages), a.files.len()) })
         }
         "pages" => {
@@ -456,7 +515,11 @@ fn run(engine: &Arc<Engine>, a: &Args) -> Result<Done, Fail> {
             let info = open(engine, a.file()?, pw)?;
             let groups: Vec<Vec<usize>> = match (a.get("--parts"), a.get("--every")) {
                 (Some(_), Some(_)) => return Err(usage("split takes --every or --parts, not both")),
-                (Some(parts), None) => parts.split(';').filter(|p| !p.trim().is_empty()).map(|p| page_list(Some(p), info.page_count)).collect::<Result<_, _>>()?,
+                // (One ; at the end is only the end.)
+                (Some(parts), None) => {
+                    let parts = parts.trim_end();
+                    parts.strip_suffix(';').unwrap_or(parts).split(';').map(|p| if p.trim().is_empty() { Err(usage("--parts: a file with no pages (like 1-3;4-9;10-)")) } else { page_list(Some(p), info.page_count) }).collect::<Result<_, _>>()?
+                }
                 (None, every) => {
                     let n: usize = every.unwrap_or("1").parse().ok().filter(|&n| n > 0).ok_or_else(|| usage("--every needs a number of pages"))?;
                     (0..info.page_count).collect::<Vec<_>>().chunks(n).map(<[usize]>::to_vec).collect()
@@ -549,8 +612,11 @@ fn run(engine: &Arc<Engine>, a: &Args) -> Result<Done, Fail> {
             let pages = order.len();
             let out = a.output()?;
             engine.save_flattened(info.doc_id, out.clone(), order, all_rot(info.page_count), read_only || a.has("--annotations"), read_only)?;
-            let text = if read_only { format!("Saved {out}: it opens without a password and can be read, printed and copied from, but not changed") } else { format!("Saved {out}") };
-            Ok(Done { json: json!({ "output": out, "pages": pages, "bytes": size(&out) }), text })
+            let mut done = saved(&out, pages_in(engine, &out, pw).unwrap_or(pages), pages);
+            if read_only {
+                done.text = format!("{}\nIt opens without a password and can be read, printed and copied from, but not changed", done.text);
+            }
+            Ok(done)
         }
         "compress" | "repair" => {
             let info = open(engine, a.file()?, pw)?;
@@ -600,7 +666,9 @@ fn run(engine: &Arc<Engine>, a: &Args) -> Result<Done, Fail> {
             if format == "pdf" {
                 let pages = order.len();
                 engine.save_parts(info.doc_id, vec![Part { pages: order, path: out.clone() }], all_rot(info.page_count))?;
-                return Ok(Done { json: json!({ "files": [out], "pages": pages, "bytes": size(&out) }), text: format!("Saved {out} ({})", pages_word(pages)) });
+                let mut done = saved(&out, pages_in(engine, &out, pw).unwrap_or(pages), pages);
+                done.json["files"] = json!([out]);
+                return Ok(done);
             }
             let r = crate::convert::Request {
                 doc: info.doc_id,
@@ -611,7 +679,7 @@ fn run(engine: &Arc<Engine>, a: &Args) -> Result<Done, Fail> {
                 out: out.clone(),
                 engine: None,
                 // Not given: the app's own default.
-                dpi: if a.get("--dpi").is_some() { Some(a.dpi()?) } else { None },
+                dpi: if a.get("--dpi").is_some() { Some(a.dpi(600.0)?) } else { None },
             };
             let cancel = std::sync::atomic::AtomicBool::new(false);
             let done = crate::convert::run(engine, &office, &r, &cancel, &mut |_, _| {})?;
@@ -773,7 +841,24 @@ pub fn set_path(add: bool, dir: &Path) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::page_list;
+    use super::{not_replaced, page_list, saved};
+
+    /// The file couldn't be replaced: a failure that says where the new one is.
+    #[test]
+    fn a_kept_copy_is_a_failure() {
+        assert!(not_replaced("a.pdf", None, "").is_ok());
+        let f = not_replaced("a.pdf", Some("in use"), "a.pdf.paginaut-tmp").err().unwrap();
+        assert_eq!((f.code, f.kind), (1, "failed"));
+        assert!(f.msg.contains("a.pdf.paginaut-tmp"), "{}", f.msg);
+    }
+
+    #[test]
+    fn lost_pages_are_said() {
+        let d = saved("nowhere.pdf", 756, 1000);
+        assert_eq!((d.json["pages"].as_u64(), d.json["pagesLost"].as_u64()), (Some(756), Some(244)));
+        assert!(d.text.contains("244 pages of 1000 couldn't be read"), "{}", d.text);
+        assert!(saved("nowhere.pdf", 3, 3).json.get("pagesLost").is_none());
+    }
 
     #[test]
     fn pages() {
@@ -786,5 +871,7 @@ mod tests {
         assert_eq!(p("last"), Some(vec![9]));
         assert_eq!(p("11"), None);
         assert_eq!(p("x"), None);
+        assert_eq!((p(""), p(" , ")), (None, None));
+        assert_eq!(page_list(None, 3).ok(), Some(vec![0, 1, 2]));
     }
 }

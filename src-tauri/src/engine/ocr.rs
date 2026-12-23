@@ -195,10 +195,42 @@ fn xy_order(segs: &[Seg], items: Vec<usize>, gutter: f32, out: &mut Vec<usize>) 
         xy_order(segs, b, gutter, out);
         return;
     }
+    // Something much taller than the rest (a large initial, a price beside a list) spans their rows: they're put in
+    // order without it, and it goes before or after them, by the side it's on. Only where there are rows, one above
+    // the other: large text within a single row ("Only 99 per month") is read in its place.
+    let height = |i: usize| segs[i].b[3] - segs[i].b[1];
+    let middle = |i: usize| segs[i].b[0] + segs[i].b[2];
+    if items.len() > 2 {
+        let mut heights: Vec<f32> = items.iter().map(|&i| height(i)).collect();
+        heights.sort_by(|a, b| a.total_cmp(b));
+        let tall = *items.iter().max_by(|&&a, &&b| height(a).total_cmp(&height(b))).unwrap();
+        if height(tall) > 1.8 * heights[(heights.len() - 1) / 2] {
+            let rest: Vec<usize> = items.iter().copied().filter(|&i| i != tall).collect();
+            let top = rest.iter().map(|&i| segs[i].b[3]).fold(f32::MAX, f32::min);
+            let rows = rest.iter().any(|&i| segs[i].b[1] >= top);
+            let first = middle(tall) <= rest.iter().map(|&i| middle(i)).sum::<f32>() / rest.len() as f32;
+            if rows {
+                if first {
+                    out.push(tall);
+                }
+                xy_order(segs, rest, gutter, out);
+                if !first {
+                    out.push(tall);
+                }
+                return;
+            }
+        }
+    }
     // One row (pieces overlapping vertically): left to right.
     let mut items = items;
     items.sort_by(|&a, &b| segs[a].b[0].total_cmp(&segs[b].b[0]));
     out.extend(items);
+}
+
+/// Read surely enough to keep. Tesseract gives frames, rules and photos as words too, of a single space and quite sure
+/// of it: written into the page, one lay over everything in the frame as a letter as tall as the frame.
+fn is_word(w: &Word) -> bool {
+    !w.5.trim().is_empty() && (w.4 >= 80.0 || w.4 >= MIN_CONFIDENCE && w.5.chars().any(|c| c.is_alphanumeric()))
 }
 
 /// PDF operators for the recognised lines (page space as shown: origin top-left,
@@ -213,7 +245,7 @@ fn page_content(lines: &[LineJson], o: [f32; 2]) -> (String, usize) {
     for (li, line) in lines.iter().enumerate() {
         let size = geoms[li].size;
         let mut cur: Option<Seg> = None;
-        for w in line.w.iter().filter(|w| w.4 >= MIN_CONFIDENCE && w.5.chars().any(|c| c.is_alphanumeric()) || w.4 >= 80.0) {
+        for w in line.w.iter().filter(|w| is_word(w)) {
             match cur.as_mut() {
                 // A gap over two text heights is a gutter, not a space.
                 Some(seg) if w.0 - seg.b[2] <= 2.0 * size => {
@@ -602,5 +634,64 @@ mod tests {
         ];
         let (s, _) = page_content(&lines, [0.0, 0.0]);
         assert_eq!(texts(&s), ["1", "first", "2", "second", "third"]);
+    }
+
+
+    fn piece(b: [f32; 4], text: &str) -> LineJson {
+        LineJson { b, bl: [b[0], b[3], b[2], b[3]], w: vec![(b[0], b[1], b[2], b[3], 95.0, text.into())] }
+    }
+
+    fn written(lines: &[LineJson]) -> Vec<String> {
+        texts(&page_content(lines, [0.0, 0.0]).0)
+    }
+
+    #[test]
+    fn frames_and_photos_are_not_words() {
+        let mut lines = vec![piece([38.0, 120.0, 41.0, 373.0], " "), piece([0.0, 420.0, 595.0, 804.0], " "), piece([38.0, 120.0, 556.0, 124.0], "")];
+        for (i, t) in ["one", "two", "three", "four"].iter().enumerate() {
+            let y = 140.0 + i as f32 * 38.0;
+            lines.push(piece([61.0 - i as f32, y, 130.0, y + 14.0], t));
+        }
+        for (i, t) in ["five", "six", "seven"].iter().enumerate() {
+            let y = 150.0 + i as f32 * 38.0;
+            lines.push(piece([330.0 - i as f32, y, 400.0, y + 12.0], t));
+        }
+        assert_eq!(written(&lines), ["one", "two", "three", "four", "five", "six", "seven"]);
+    }
+
+    #[test]
+    fn a_large_initial_leaves_the_lines_beside_it_in_order() {
+        let lines = [
+            piece([40.0, 100.0, 80.0, 142.0], "T"),
+            piece([90.0, 100.0, 300.0, 112.0], "a"),
+            piece([89.0, 115.0, 300.0, 127.0], "b"),
+            piece([88.0, 130.0, 300.0, 142.0], "c"),
+            piece([40.0, 145.0, 300.0, 157.0], "d"),
+        ];
+        assert_eq!(written(&lines), ["T", "a", "b", "c", "d"]);
+        let price = [piece([50.0, 101.0, 200.0, 113.0], "a"), piece([49.0, 116.0, 200.0, 128.0], "b"), piece([205.0, 100.0, 260.0, 130.0], "99")];
+        assert_eq!(written(&price), ["a", "b", "99"]);
+    }
+
+    #[test]
+    fn large_text_in_a_row_keeps_its_place() {
+        let row = [piece([50.0, 118.0, 90.0, 130.0], "Only"), piece([95.0, 100.0, 140.0, 132.0], "99"), piece([145.0, 118.0, 230.0, 130.0], "per month")];
+        assert_eq!(written(&row), ["Only", "99", "per month"]);
+        // Two of them, and at the row's end.
+        let row = [
+            piece([50.0, 118.0, 90.0, 130.0], "From"),
+            piece([95.0, 100.0, 140.0, 132.0], "10"),
+            piece([145.0, 118.0, 175.0, 130.0], "to"),
+            piece([180.0, 100.0, 225.0, 132.0], "20"),
+        ];
+        assert_eq!(written(&row), ["From", "10", "to", "20"]);
+        // Beside two rows they go after them.
+        let rows = [
+            piece([50.0, 101.0, 100.0, 113.0], "a"),
+            piece([49.0, 116.0, 100.0, 128.0], "b"),
+            piece([105.0, 100.0, 145.0, 130.0], "99"),
+            piece([150.0, 100.0, 190.0, 130.0], "88"),
+        ];
+        assert_eq!(written(&rows), ["a", "b", "99", "88"]);
     }
 }

@@ -1,7 +1,8 @@
 # The test gate: everything that must pass before a dependency bump or a release is kept.
 #   powershell -File tools/test-all.ps1 [-Office] [-Quick]
-# Runs the TypeScript check, the Rust unit tests and the engine suites (rendering, saving, editing, redaction,
-# forms of protection, stamps, page sizes, bookmarks, inserting, extracting, Compare, changes after a signature) on copies of testfiles/.
+# Runs the TypeScript check, the page's and the Rust unit tests and the engine suites (rendering, saving, editing, redaction,
+# forms of protection, stamps, page sizes, bookmarks, inserting, extracting, Compare, changes after a signature, selecting
+# text) and the command line, on copies of testfiles/.
 # -Office adds the Office conversion suites (slow; need Microsoft Office or the LibreOffice pack).
 # -Quick skips the engine suites. Exits 1 if anything failed; a summary is printed at the end.
 param([switch]$Office, [switch]$Quick)
@@ -23,6 +24,7 @@ function Step($name, [scriptblock]$run) {
 
 Push-Location $root
 Step "TypeScript" { cmd /c "npx tsc --noEmit -p . 2>&1" | Select-Object -Last 20 }
+Step "Page unit tests" { cmd /c "node tools/unit-test.mjs 2>&1" | Select-String "pass \d|fail \d|Error" }
 Push-Location src-tauri
 Step "Rust unit tests" { cmd /c "`"$cargo`" test --lib 2>&1" | Select-String "test result|FAILED|panicked" }
 
@@ -32,7 +34,7 @@ if (-not $Quick) {
     $results["Engine suites"] = "SKIPPED (no testfiles/)"
   } else {
     New-Item -ItemType Directory -Force $temp | Out-Null
-    $suites = "save", "edit", "redact", "secure", "stamp", "pagesize", "meta", "insert", "extract", "compare", "sigpages"
+    $suites = "save", "edit", "redact", "secure", "stamp", "pagesize", "meta", "insert", "extract", "compare", "sigpages", "select"
     if ($Office) { $suites += "office", "convert" }
     # Build them all once, then run each.
     cmd /c "`"$cargo`" build --release --examples 2>&1" | Select-String "^error|Finished"
@@ -41,6 +43,8 @@ if (-not $Quick) {
       New-Item -ItemType Directory -Force $dir | Out-Null
       Step "suite: $s" { cmd /c "`"$cargo`" run --release --quiet --example ${s}_test -- `"$files`" `"$dir`" 2>&1" | Select-Object -Last 6 }
     }
+    cmd /c "`"$cargo`" build --release --bin paginaut 2>&1" | Select-String "^error|Finished"
+    Step "command line" { cmd /c "node `"$root\tools\cli-test.mjs`" `"$root\src-tauri\target\release\paginaut.exe`" 2>&1" | Select-String "pass \d|fail \d|Error" }
   }
 }
 Pop-Location

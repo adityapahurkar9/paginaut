@@ -7,7 +7,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import * as A from "./actions";
 import { api } from "./api";
-import { activeKey, activeTab, closeTab, dialog, showToast, findOpen, openFiles, openHome, paletteOpen, persistPositions, samePath, setMinimized, readyToClose, tabs, openSettings, settingsOpen } from "./store";
+import { activeKey, activeTab, closeTab, dialog, showToast, findOpen, openFiles, openHome, paletteOpen, persistPositions, samePath, setMinimized, readyToClose, stayOpen, tabs, openSettings, settingsOpen } from "./store";
 import * as P from "./pages";
 import * as C from "./compare";
 import "./themes";
@@ -140,7 +140,7 @@ getCurrentWindow().onCloseRequested(async (event) => {
   persistPositions();
   event.preventDefault();
   if (!(await readyToClose())) return;
-  for (const t of tabs.value.filter((t) => t.dirty.value)) if (!(await closeTab(t))) return;
+  for (const t of tabs.value.filter((t) => t.dirty.value)) if (!(await closeTab(t))) return void stayOpen();
   if (C.compare.value) C.closeCompare();
   // The other windows carry on: this one's documents close (the last window's go with the app).
   if ((await api.windowList().catch(() => [])).length) await Promise.allSettled(tabs.value.map((t) => t.info.value && api.close(t.info.value.docId)));

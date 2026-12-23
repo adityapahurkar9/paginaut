@@ -5,6 +5,7 @@ import { api, newId, type Quad } from "./api";
 import { authorName } from "./annots";
 import { DOC_STEP } from "./edits";
 import { formsChanged } from "./forms";
+import { onShown } from "./hits";
 import { closePane, openPane, pane } from "./panes";
 import { activeTab, showToast, type Tab } from "./store";
 
@@ -127,35 +128,43 @@ export const PATTERNS: { name: string; hint: string; re: string; check?: (text: 
 /** Finds every match in the document: file page → hits (flat quads, 8 numbers each). */
 export function findAll(tab: Tab, needle: string, regex: boolean, matchCase: boolean): Promise<{ hits: Map<number, number[][]>; limited: boolean; partial: boolean }> {
   const info = tab.info.value!;
-  const hits = new Map<number, number[][]>();
+  const found = new Map<number, number[][]>();
+  // Not on pages deleted from view (they don't get saved).
+  const shown = () => onShown(found, tab.edits.value?.order ?? [...found.keys()]);
   return new Promise((resolve, reject) => {
     void api
       .search(info.docId, needle, { matchCase, regex, snippets: false, start: 0 }, newId(), (ev) => {
-        if (ev.kind === "hits") hits.set(ev.page, ev.hits);
+        if (ev.kind === "hits") found.set(ev.page, ev.hits);
         else if (ev.kind === "done") {
           // A pattern can give up on a very long page: what it found elsewhere still counts.
-          if (ev.error && !hits.size) reject(regex ? "That pattern isn't valid, or too slow for these pages." : ev.error);
-          else resolve({ hits, limited: ev.limited, partial: !!ev.error });
+          if (ev.error && !found.size) reject(regex ? "That pattern isn't valid, or too slow for these pages." : ev.error);
+          else resolve({ hits: shown(), limited: ev.limited, partial: !!ev.error });
         }
       })
       .catch(reject);
   });
 }
 
-/** Keeps the hits whose text passes `check` (read from under each hit, a page's hits in one call). */
+/** Keeps the hits whose text passes `check` (read from under each hit, a page's hits in one call). `unchecked`: hits on
+ *  pages whose text couldn't be read, which may well be what's looked for. */
 export async function checkHits(tab: Tab, hits: Map<number, number[][]>, check: (text: string) => boolean) {
   const docId = tab.info.value!.docId;
   const out = new Map<number, number[][]>();
+  const unchecked = new Map<number, number[][]>();
   for (const [page, list] of hits) {
     const areas = list.map((q): [number, number, number, number] => {
       const xs = q.filter((_, i) => i % 2 === 0), ys = q.filter((_, i) => i % 2 === 1);
       return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
     });
-    const texts = await api.areaTexts(docId, page, areas).catch(() => [] as string[]);
-    const keep = list.filter((_, k) => check(texts[k] ?? ""));
+    const texts = await api.areaTexts(docId, page, areas).catch(() => null);
+    if (texts?.length !== list.length) {
+      unchecked.set(page, list);
+      continue;
+    }
+    const keep = list.filter((_, k) => check(texts[k]));
     if (keep.length) out.set(page, keep);
   }
-  return out;
+  return { hits: out, unchecked };
 }
 
 /** Marks every match (each hit its own mark, so one can be taken off again). Returns how many. */

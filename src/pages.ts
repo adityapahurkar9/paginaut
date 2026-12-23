@@ -2,11 +2,14 @@
 // tab's Edits snapshot; the viewer and thumbnails redraw from it instantly
 // and nothing touches the file until the user saves.
 import { save as saveDialog } from "@tauri-apps/plugin-dialog";
-import { api, type DocInfo, type Inserted, type InsertSource, type SaveOptions } from "./api";
+import { api, holdChanges, type DocInfo, type Inserted, type InsertSource, type SaveOptions } from "./api";
 import * as E from "./edits";
 import { metaChanged } from "./edits";
-import { formsChanged, initForms } from "./forms";
-import { ask, baseName, rememberFile, samePath, setSaveHook, settings, settleEdits, showToast, tabs, type Tab } from "./store";
+import { refreshAnnots } from "./annots";
+import { formsChanged, initForms, keepTyped } from "./forms";
+import { placesOf } from "./hits";
+import { pagesMoved, searchAgain } from "./search";
+import { ask, baseName, isMarkdown, rememberFile, samePath, setSaveHook, settings, settleEdits, showToast, tabs, typing, type Tab } from "./store";
 
 /** Pages an action applies to: the thumbnail selection if it includes `page`, else just `page`. */
 export function targets(tab: Tab, page?: number): number[] {
@@ -15,6 +18,32 @@ export function targets(tab: Tab, page?: number): number[] {
   if (sel.size > 1 && sel.has(p)) return [...sel].sort((a, b) => a - b);
   if (page === undefined && sel.size > 0) return [...sel].sort((a, b) => a - b);
   return [p];
+}
+
+/** The file is being written: nothing changes until that's done (said to the user). */
+function locked(tab: Tab): boolean {
+  if (tab.saving.value) showToast(`${tab.name} is being saved. Change it when that's done.`, 4000);
+  return tab.saving.value;
+}
+
+/**
+ * Runs `write` (which writes the document and shows the result) with the document held still: changes on their way are
+ * in it first, and none is taken until it's done.
+ */
+export async function whileSaving<T>(tab: Tab, write: () => Promise<T>): Promise<T> {
+  tab.saving.value = true;
+  let release = () => {};
+  let letIn = () => {};
+  try {
+    // What's typed from here on waits, and goes in once the file is written.
+    letIn = await tab.drafts.hold();
+    if (tab.info.value) release = await holdChanges(tab.info.value.docId);
+    return await write();
+  } finally {
+    release();
+    tab.saving.value = false;
+    letIn();
+  }
 }
 
 function apply(tab: Tab, next: E.Edits, keepPage?: number) {
@@ -30,46 +59,55 @@ function setEdits(tab: Tab, next: E.Edits, keepPage?: number) {
   tab.pageCount.value = next.order.length;
   const specs = E.specs(next, tab.sizes.value ?? []);
   tab.viewer?.setPages(specs, keepPage ?? Math.min(tab.page.value, specs.length - 1));
+  pagesMoved(tab);
+  // A rotation waiting to be saved by itself isn't alone any more (or is again).
+  maybeAutoSave(tab);
 }
 
 /** Each tab's own wait before its rotations are saved (one for all would let a second tab's rotation cancel the
  *  first tab's save). */
 const autoSaveTimers = new WeakMap<Tab, number>();
+/** Rotations are there to be saved by themselves: the setting is on, and nothing else changed. Other unsaved changes
+ *  (pages deleted or moved, inserted pages, forms) wait for Save. */
+const onlyTurned = (tab: Tab) => {
+  const e = tab.edits.value;
+  return settings.value.autoSaveRotations && !!e && savesInPlace(tab) && !tab.docChanged.value && E.onlyRotations(e) && !E.isIdentity(e);
+};
 function maybeAutoSave(tab: Tab) {
   clearTimeout(autoSaveTimers.get(tab));
-  const e = tab.edits.value;
-  // Only rotations: other unsaved changes (inserted pages, forms) wait for Save.
-  if (!settings.value.autoSaveRotations || !e || !savesInPlace(tab) || tab.docChanged.value || !E.onlyRotations(e) || E.isIdentity(e)) return;
+  if (!onlyTurned(tab)) return;
   autoSaveTimers.set(
     tab,
     window.setTimeout(() => {
       // Closed (or moved to another window) meanwhile: nothing to save here.
-      if (tabs.value.includes(tab)) void save(tab);
+      if (!tabs.value.includes(tab)) return;
+      // Saving takes in what's being typed, and closes its box: not in the middle of it.
+      if (typing(tab)) maybeAutoSave(tab);
+      // Looked at again now: something else can have changed in the meantime.
+      else if (onlyTurned(tab)) void save(tab, false, true);
     }, 1200),
   );
 }
 
 export function rotatePages(tab: Tab, by: 90 | -90 | 180, page?: number) {
   const e = tab.edits.value;
-  if (!e) return;
+  if (!e || locked(tab)) return;
   apply(tab, E.rotate(e, targets(tab, page), by));
-  maybeAutoSave(tab);
 }
 
 /** Sets how far pages (by index in the file) are turned, e.g. to show sideways scans upright; one undo step. */
 export function turnSources(tab: Tab, turns: [number, number][]) {
   const e = tab.edits.value;
-  if (!e) return;
+  if (!e || locked(tab)) return;
   const rot = e.rot.slice();
   for (const [src, deg] of turns) if (src < rot.length) rot[src] = ((deg % 360) + 360) % 360;
   if (rot.every((r, i) => r === e.rot[i])) return;
   apply(tab, { order: e.order, rot });
-  maybeAutoSave(tab);
 }
 
 export function deletePages(tab: Tab, page?: number) {
   const e = tab.edits.value;
-  if (!e) return;
+  if (!e || locked(tab)) return;
   const views = targets(tab, page);
   if (views.length >= e.order.length) {
     showToast("A document needs at least one page");
@@ -83,7 +121,7 @@ export function deletePages(tab: Tab, page?: number) {
 
 export function movePages(tab: Tab, views: number[], to: number) {
   const e = tab.edits.value;
-  if (!e || !views.length) return;
+  if (!e || !views.length || locked(tab)) return;
   const next = E.move(e, views, to);
   if (next.order.every((p, i) => p === e.order[i])) return;
   // New position of the first moved page = number of unmoved pages before the gap.
@@ -203,7 +241,7 @@ function pagesChanged(tab: Tab) {
 
 export function undo(tab: Tab) {
   const e = tab.edits.value;
-  const prev = e && tab.history.undo(e);
+  const prev = e && !locked(tab) && tab.history.undo(e);
   if (!prev) return;
   tab.historyVersion.value++;
   if (prev === E.DOC_STEP) return void docStep(tab, false);
@@ -218,12 +256,11 @@ export function undo(tab: Tab) {
   }
   setEdits(tab, prev);
   tab.pageSel.value = new Set();
-  maybeAutoSave(tab);
 }
 
 export function redo(tab: Tab) {
   const e = tab.edits.value;
-  const next = e && tab.history.redo(e);
+  const next = e && !locked(tab) && tab.history.redo(e);
   if (!next) return;
   tab.historyVersion.value++;
   if (next === E.DOC_STEP) return void docStep(tab, true);
@@ -238,12 +275,22 @@ export function redo(tab: Tab) {
   }
   setEdits(tab, next);
   tab.pageSel.value = new Set();
-  maybeAutoSave(tab);
 }
 
-/** The tab shows the file just saved (or signed): fresh pages, no undo history. */
-export async function adoptSaved(tab: Tab, saved: DocInfo, page?: number) {
+/** The tab shows the file just saved (or signed): fresh pages, no undo history. `order`: the pages it was saved with, by
+ *  their places before (when they can have moved). */
+export async function adoptSaved(tab: Tab, saved: DocInfo, page?: number, order?: number[]) {
   const sizes = await api.pageSizes(saved.docId);
+  // What was typed meanwhile stays with its page. (Pages a damaged file lost: the nearest there is.)
+  const places = order && placesOf(order);
+  const at = (src: number) => {
+    const view = places ? places.get(src) : src;
+    return view === undefined ? undefined : Math.min(view, Math.max(0, saved.pageCount - 1));
+  };
+  keepTyped(tab, at);
+  tab.drafts.moved(at);
+  // Saved with pages moved, deleted or turned (or shown from another document): what Find found was in the old one.
+  const other = saved.docId !== tab.info.value?.docId || !tab.edits.value || !E.isIdentity(tab.edits.value);
   if (page === undefined) page = tab.viewer?.viewState().page;
   tab.viewer?.reset(saved);
   tab.info.value = saved;
@@ -253,8 +300,14 @@ export async function adoptSaved(tab: Tab, saved: DocInfo, page?: number) {
   tab.history.clear();
   tab.historyVersion.value++;
   tab.pageSel.value = new Set();
+  // (Before the pages are drawn: what's kept of their paragraphs and comments goes by their old places.)
+  if (other) {
+    tab.contentRev.value++;
+    refreshAnnots(tab);
+  }
   setEdits(tab, E.identity(saved.pageCount), page);
   tab.docChanged.value = false;
+  if (other) searchAgain(tab);
   void initForms(tab);
   afterOpenHooks.forEach((f) => f(tab));
   rememberFile(tab.path, { pages: saved.pageCount });
@@ -292,38 +345,43 @@ export function setSaveOverride(fn: typeof saveOverride) {
  * for a file name and write a new PDF, which the tab then shows ("Save as PDF"). `saveAs` on a PDF is "Save a copy":
  * a copy is written and the tab stays on its file, edits still to save there. Resolves true on success.
  */
-export async function save(tab: Tab, saveAs = false): Promise<boolean> {
+export async function save(tab: Tab, saveAs = false, rotationsOnly = false): Promise<boolean> {
   // One save of a tab at a time, from its very start: the questions below take time, and a second save let in
   // meanwhile (Ctrl+S, the rotations' timer) would apply the same page changes to the file just saved.
   if (entered.has(tab) || tab.saving.value) return false;
   entered.add(tab);
   try {
-    return await saveNow(tab, saveAs);
+    return await saveNow(tab, saveAs, rotationsOnly);
   } finally {
     entered.delete(tab);
   }
 }
 const entered = new WeakSet<Tab>();
 
-async function saveNow(tab: Tab, saveAs: boolean): Promise<boolean> {
-  // The form field, text box or paragraph still being typed in goes into the document first. If it can't, that has been
-  // said, and nothing is saved: "Saved" over it would read as if it had been taken in.
-  if (!(await settleEdits(tab))) return false;
+async function saveNow(tab: Tab, saveAs: boolean, rotationsOnly: boolean): Promise<boolean> {
+  // The form field, text box or paragraph still being typed in goes into the document first. If it can't,
+  // nothing is saved, and that's said: "Saved" over it would read as if it had been taken in.
+  if (!(await settleEdits(tab))) {
+    showToast(`${tab.name} wasn't saved. ${tab.drafts.why || "What you typed last couldn't be put into the document."}`, 8000);
+    return false;
+  }
+  // Rotations saving themselves: not with a form field that has just gone in.
+  if (rotationsOnly && !onlyTurned(tab)) return false;
   const own = await saveOverride(tab, saveAs);
   if (own !== null) return own;
   if (!(await beforeSave(tab))) return false;
   const info = tab.info.value;
-  const e = tab.edits.value;
+  let e = tab.edits.value;
   if (!info || !e || tab.saving.value) return false;
   let target: string | null = null;
   const inPlace = savesInPlace(tab);
   // "Save a copy as" writes a copy and stays on this file (its edits still to save here); "Save as PDF" of a file
-  // that can't be saved in place moves the tab onto the new PDF.
-  let copy = saveAs && inPlace;
+  // that can't be saved in place moves the tab onto the new PDF. Not a Markdown file's, which is still being written.
+  let copy = saveAs && (inPlace || isMarkdown(tab.path));
   if (saveAs || !inPlace) {
     const stem = baseName(tab.path).replace(/\.[^.]+$/, "");
     target = await saveDialog({
-      title: inPlace ? "Save a copy as" : "Save as PDF",
+      title: inPlace ? "Save a copy as" : copy ? "Save a copy as PDF" : "Save as PDF",
       defaultPath: tab.path.replace(/[^\\/]+$/, `${stem}${saveAs && inPlace ? " (copy)" : ""}.pdf`),
       filters: [{ name: "PDF", extensions: ["pdf"] }],
     });
@@ -359,48 +417,49 @@ async function saveNow(tab: Tab, saveAs: boolean): Promise<boolean> {
       if (go === "keep") keep = ch.part;
     }
   }
-  tab.saving.value = true;
   const t0 = performance.now();
-  try {
-    const view = tab.viewer?.viewState();
-    const kept = keep ? await api.pdfaKeep(info.docId, keep) : null;
-    // The fixes are a step in the document's journal: one in the tab's history too, so a save that then fails
-    // leaves Undo in step (it takes the fixes back, not your last edit).
-    if (kept) metaChanged(tab);
-    if (copy) {
-      await api.saveParts(info.docId, [{ pages: e.order, path: target! }], e.rot);
+  return whileSaving(tab, async () => {
+    try {
+      // The pages as they are now that nothing changes them any more.
+      e = tab.edits.value ?? e!;
+      const view = tab.viewer?.viewState();
+      const kept = keep ? await api.pdfaKeep(info.docId, keep) : null;
+      // The fixes are a step in the document's journal: one in the tab's history too, so a save that then fails
+      // leaves Undo in step (it takes the fixes back, not your last edit).
+      if (kept) metaChanged(tab);
+      if (copy) {
+        await api.saveParts(info.docId, [{ pages: e.order, path: target! }], e.rot);
+        showToast(
+          kept?.substitutes.length
+            ? `Saved a copy as ${baseName(target!)} (PDF/A-${keep}b). Fonts stood in: ${kept.substitutes.join("; ")}`
+            : `Saved a copy as ${baseName(target!)} · ${Math.round(performance.now() - t0)} ms`,
+          kept?.substitutes.length ? 9000 : undefined,
+        );
+        return true;
+      }
+      const saved = await api.save(info.docId, e.order, e.rot, target);
+      await adoptSaved(tab, saved, view?.page, e.order);
+      if (keptNotSaved(tab, saved)) return false;
+      const lost = e.order.length - saved.pageCount;
+      // Checked again as saved: what Paginaut couldn't put right is said.
+      const left = keep ? (await api.pdfaCheck(saved.docId, keep).catch(() => null))?.issues ?? [] : [];
       showToast(
-        kept?.substitutes.length
-          ? `Saved a copy as ${baseName(target!)} (PDF/A-${keep}b). Fonts stood in: ${kept.substitutes.join("; ")}`
-          : `Saved a copy as ${baseName(target!)} · ${Math.round(performance.now() - t0)} ms`,
-        kept?.substitutes.length ? 9000 : undefined,
+        lost > 0
+          ? `Saved ${baseName(saved.path)}. The file was damaged: ${lost} ${lost === 1 ? "page" : "pages"} couldn't be read and ${lost === 1 ? "was" : "were"} left out.`
+          : left.length
+            ? `Saved ${baseName(saved.path)}, but it's no longer PDF/A-${keep}b: ${left.map((i) => i.text).join("; ")}`
+            : kept?.substitutes.length
+              ? `Saved ${baseName(saved.path)} as PDF/A-${keep}b. Fonts stood in: ${kept.substitutes.join("; ")}`
+              : `Saved ${baseName(saved.path)} · ${Math.round(performance.now() - t0)} ms`,
+        lost > 0 || left.length || kept?.substitutes.length ? 9000 : undefined,
       );
       return true;
+    } catch (err) {
+      failedSave(tab);
+      showToast(`Couldn't save: ${err}`, 5000);
+      return false;
     }
-    const saved = await api.save(info.docId, e.order, e.rot, target);
-    await adoptSaved(tab, saved, view?.page);
-    if (keptNotSaved(tab, saved)) return false;
-    const lost = e.order.length - saved.pageCount;
-    // Checked again as saved: what Paginaut couldn't put right is said.
-    const left = keep ? (await api.pdfaCheck(saved.docId, keep).catch(() => null))?.issues ?? [] : [];
-    showToast(
-      lost > 0
-        ? `Saved ${baseName(saved.path)}. The file was damaged: ${lost} ${lost === 1 ? "page" : "pages"} couldn't be read and ${lost === 1 ? "was" : "were"} left out.`
-        : left.length
-          ? `Saved ${baseName(saved.path)}, but it's no longer PDF/A-${keep}b: ${left.map((i) => i.text).join("; ")}`
-          : kept?.substitutes.length
-            ? `Saved ${baseName(saved.path)} as PDF/A-${keep}b. Fonts stood in: ${kept.substitutes.join("; ")}`
-            : `Saved ${baseName(saved.path)} · ${Math.round(performance.now() - t0)} ms`,
-      lost > 0 || left.length || kept?.substitutes.length ? 9000 : undefined,
-    );
-    return true;
-  } catch (err) {
-    failedSave(tab);
-    showToast(`Couldn't save: ${err}`, 5000);
-    return false;
-  } finally {
-    tab.saving.value = false;
-  }
+  });
 }
 
 /** A save failed: the document is as it was before (the engine took the save's own changes back), but what could be
@@ -453,20 +512,20 @@ export async function saveWithOptions(tab: Tab, opts: SaveOptions, target: strin
   const info = tab.info.value;
   const e = tab.edits.value;
   if (!info || !e || tab.saving.value) return null;
-  tab.saving.value = true;
-  try {
-    const view = tab.viewer?.viewState();
-    const saved = await api.saveWith(info.docId, e.order, e.rot, target, opts);
-    await adoptSaved(tab, saved, view?.page);
-    if (keptNotSaved(tab, saved)) return null;
-    return saved;
-  } catch (err) {
-    failedSave(tab);
-    showToast(`Couldn't save: ${err}`, 6000);
-    return null;
-  } finally {
-    tab.saving.value = false;
-  }
+  return whileSaving(tab, async () => {
+    try {
+      const view = tab.viewer?.viewState();
+      const now = tab.edits.value ?? e;
+      const saved = await api.saveWith(info.docId, now.order, now.rot, target, opts);
+      await adoptSaved(tab, saved, view?.page, now.order);
+      if (keptNotSaved(tab, saved)) return null;
+      return saved;
+    } catch (err) {
+      failedSave(tab);
+      showToast(`Couldn't save: ${err}`, 6000);
+      return null;
+    }
+  });
 }
 
 /**

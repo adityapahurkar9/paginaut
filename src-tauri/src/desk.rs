@@ -1281,15 +1281,10 @@ pub async fn markdown_preview(state: State<'_, AppState>, path: String, text: St
 pub async fn markdown_save(path: String, text: String, bom: bool) -> Res<()> {
     blocking(move || {
         markdown_path(&path)?;
-        let tmp = format!("{path}.paginaut-tmp");
         // UTF-8, with the byte order mark the file had (some programs tell UTF-8 by it).
         let mut bytes = if bom { b"\xef\xbb\xbf".to_vec() } else { Vec::new() };
         bytes.extend_from_slice(text.as_bytes());
-        std::fs::write(&tmp, bytes).map_err(|e| format!("Couldn't save: {e}"))?;
-        std::fs::rename(&tmp, &path).map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
-            format!("Couldn't save: {e}")
-        })
+        crate::convert::replace_file(std::path::Path::new(&path), &bytes).map_err(|e| format!("Couldn't save: {e}"))
     })
     .await
 }
@@ -1859,6 +1854,9 @@ pub enum PrintEvent {
     /// The dialog said print: this many pages.
     Started { total: usize },
     Page { done: usize },
+    /// Handed over to the printer: it can't be stopped from here any more (Linux).
+    #[cfg_attr(windows, allow(dead_code))]
+    Sending,
 }
 
 static PRINTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1896,8 +1894,8 @@ pub async fn print_doc(
                 .map_err(|e| e.to_string())?;
             let mut rx = rx;
             let Some(chosen) = rx.recv().await.ok_or("The print dialog closed unexpectedly.")?? else { return Ok(None) };
-            let _ = on_event.send(PrintEvent::Started { total: chosen.pages.len() });
             PRINT_STOP.store(false, Ordering::Release);
+            let _ = on_event.send(PrintEvent::Started { total: chosen.pages.len() });
             let stop = PRINT_STOP.clone();
             blocking(move || {
                 crate::print::print(chosen, &d, &name, &pages, &stop, |done| {
@@ -1928,13 +1926,22 @@ pub async fn print_doc(
             .map_err(|e| e.to_string())?;
             let Some(chosen) = rx.recv().await.ok_or("The print dialog closed unexpectedly.")? else { return Ok(None) };
             let total = chosen.len();
+            PRINT_STOP.store(false, Ordering::Release);
             let _ = on_event.send(PrintEvent::Started { total });
             let file = std::env::temp_dir().join(format!("paginaut-print-{}.pdf", std::process::id())).to_string_lossy().into_owned();
             let f = file.clone();
-            blocking(move || crate::print_linux::write(&engine, doc, &pages, &chosen, &f)).await?;
+            blocking(move || crate::print_linux::write(&engine, doc, &pages, &chosen, &f, &PRINT_STOP)).await?;
             let (tx, mut rx) = tauri::async_runtime::channel(1);
+            let events = on_event.clone();
             window
                 .run_on_main_thread(move || {
+                    // The last moment it can be stopped: Stop pressed while the pages were being written.
+                    if PRINT_STOP.load(Ordering::Acquire) {
+                        crate::print_linux::forget(&file);
+                        let _ = tx.try_send(Err("stopped".into()));
+                        return;
+                    }
+                    let _ = events.send(PrintEvent::Sending);
                     crate::print_linux::send(&name, file, move |r| {
                         let _ = tx.try_send(r);
                     })

@@ -38,7 +38,7 @@ pub fn save(dir: &PathBuf, list: &[SigEntry]) -> Result<(), String> {
     let sealed = dpapi::protect(&plain)?;
     let tmp = store_path(dir).with_extension("tmp");
     std::fs::write(&tmp, sealed).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, store_path(dir)).map_err(|e| e.to_string())
+    crate::engine::rename_new(&tmp, store_path(dir)).map_err(|e| e.to_string())
 }
 
 #[cfg(windows)]

@@ -143,7 +143,7 @@ impl ModelDirs {
             if got != sha {
                 return Err(format!("The downloaded {} model didn't match the expected one; try again.", lang.name));
             }
-            std::fs::rename(&part, &dest).map_err(|e| e.to_string())
+            crate::engine::rename_new(&part, &dest).map_err(|e| e.to_string())
         });
         if res.is_err() {
             let _ = std::fs::remove_file(&part);

@@ -4,8 +4,9 @@ import { signal } from "@preact/signals";
 import { api } from "./api";
 import { baseName, showToast, type Tab } from "./store";
 
-/** A print under way: pages sent so far, of how many (0 while the dialog is open). */
-export const printing = signal<{ done: number; total: number } | null>(null);
+/** A print under way: pages sent so far, of how many (0 while the dialog is open); `sent`: the printer has it, and it
+ *  can't be stopped here any more. */
+export const printing = signal<{ done: number; total: number; sent?: boolean } | null>(null);
 
 export async function printTab(tab: Tab) {
   const info = tab.info.value;
@@ -17,7 +18,7 @@ export async function printTab(tab: Tab) {
   try {
     const n = await api.print(info.docId, baseName(tab.path), pages, Math.min(tab.page.value, pages.length - 1), (e) => {
       if (e.kind === "started") printing.value = { done: 0, total: e.total };
-      else if (printing.value) printing.value = { ...printing.value, done: e.done };
+      else if (printing.value) printing.value = e.kind === "sending" ? { ...printing.value, sent: true } : { ...printing.value, done: e.done };
     });
     if (n != null) showToast(n === 1 ? "Sent 1 page to the printer." : `Sent ${n} pages to the printer.`, 3500);
   } catch (e) {

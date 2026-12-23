@@ -4,6 +4,7 @@ import * as A from "../actions";
 import * as S from "../search";
 import { ordinal, searchOpts, setSearchOpts } from "../search";
 import * as P from "../pages";
+import { findPattern } from "../words";
 import { setCoverSeparate, setViewMode } from "../modes";
 import { startLayoutEdit } from "./LayoutPanel";
 import { clearForm } from "../forms";
@@ -267,7 +268,7 @@ function commands(): Item[] {
     c("Repair a damaged PDF…", withTab((t) => startSecure(t, "repair")), "", () => hasDoc() && !!activeTab.value?.info.value?.isPdf),
     c("Redact: remove or cover text and areas…", withTab((t) => startRedact(t)), "", () => hasDoc() && !!activeTab.value?.info.value?.isPdf),
     c("Sanitize: remove metadata, scripts, hidden text…", withTab((t) => startRedact(t)), "", () => hasDoc() && !!activeTab.value?.info.value?.isPdf),
-    c("Edit text and pictures (change words on the page)", withTab((t) => toggleTextEdit(t)), "", () => hasDoc() && !!activeTab.value?.info.value?.isPdf),
+    c("Edit text and pictures (change words on the page)", withTab((t) => void toggleTextEdit(t)), "", () => hasDoc() && !!activeTab.value?.info.value?.isPdf),
     c("Edit the Markdown source", withTab((t) => void openMdPane(t)), "", () => hasDoc() && isMarkdown(activeTab.value!.path)),
     c("Convert to Markdown…", withTab((t) => startExport(t, "md")), "", hasDoc),
     c("Add a picture to the page…", withTab((t) => void addPicture(t)), "", () => hasDoc() && !!activeTab.value?.info.value?.isPdf),
@@ -306,14 +307,7 @@ function commands(): Item[] {
 
 /** Snippet centred on its own match (the n-th in the line), with matches emphasised. */
 function Snippet({ text, query, occurrence }: { text: string; query: string; occurrence: number }) {
-  let re: RegExp | null = null;
-  try {
-    const o = searchOpts.value;
-    const body = o.regex ? query : query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    re = new RegExp(o.wholeWord ? `\\b(?:${body})\\b` : body, o.matchCase ? "g" : "gi");
-  } catch {
-    re = null;
-  }
+  const re = findPattern(query, searchOpts.value);
   if (!re) return <span>{text.slice(0, 160)}</span>;
   const matches = [...text.matchAll(re)].filter((m) => m[0]);
   const own = matches[Math.min(occurrence, matches.length - 1)];
@@ -371,7 +365,7 @@ function PaletteInner() {
     const hits: Item[] =
       doc && search && search.query === q.trim()
         ? S.listHits(search, 60).map((h) => ({
-            label: `${h.page + 1}`,
+            label: `${(search.places.get(h.page) ?? h.page) + 1}`,
             page: h.page,
             snippet: h.snippet,
             occurrence: h.occurrence,

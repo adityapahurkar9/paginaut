@@ -513,7 +513,7 @@ function ToolsTools({ tab }: { tab: Tab | null }) {
       {tab && isMarkdown(tab.path) ? (
         <TB icon={I(TextCursorInput, 17)} label="Edit" title="Edit the Markdown source: the pages follow as you type (Ctrl+S saves the .md file)" on={open === "markdown"} onClick={() => toggleMdPane(tab)} />
       ) : (
-        <TB icon={I(TextCursorInput, 17)} label="Edit" title="Change words, move, resize, replace or delete pictures on the page (Esc to stop)" on={!!tab && textEdit.value === tab} disabled={!pdf} onClick={() => tab && toggleTextEdit(tab)} />
+        <TB icon={I(TextCursorInput, 17)} label="Edit" title="Change words, move, resize, replace or delete pictures on the page (Esc to stop)" on={!!tab && textEdit.value === tab} disabled={!pdf} onClick={() => tab && void toggleTextEdit(tab)} />
       )}
       <TB icon={I(FilePlus2, 17)} label="Insert" menu disabled={!pdf} onClick={(e) => openMenu(e, [
         { label: "Pages from a file…", run: () => tab && void startInsert(tab) },

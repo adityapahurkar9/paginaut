@@ -109,6 +109,7 @@ pub fn write(d: &Doc, order: &[usize], path: &str, progress: &mut dyn FnMut(usiz
     let paras: Vec<&Paragraph> = pages.iter().flatten().filter_map(|b| if let Block::Para(p) = b { Some(p) } else { None }).collect();
     let body = body_size(&paras);
     let mut md: Vec<String> = Vec::new();
+    let mut put = Pictures { dir: dir.clone(), was: std::fs::read_to_string(out).unwrap_or_default(), made_dir: false, files: Vec::new(), done: false };
     let mut pictures = 0;
     for blocks in &pages {
         for b in blocks {
@@ -126,12 +127,8 @@ pub fn write(d: &Doc, order: &[usize], path: &str, progress: &mut dyn FnMut(usiz
                 Block::Table(t) => md.push(table(t)),
                 Block::Picture(pic, _, _) => {
                     let (data, kind) = pic.read(d)?;
-                    if pictures == 0 {
-                        std::fs::create_dir_all(&dir).map_err(|e| format!("Couldn't make {}: {e}", dir.display()))?;
-                    }
                     pictures += 1;
-                    let name = format!("picture-{pictures}.{}", if kind == "png" { "png" } else { "jpg" });
-                    std::fs::write(dir.join(&name), &data).map_err(|e| e.to_string())?;
+                    let name = put.add(pictures, if kind == "png" { "png" } else { "jpg" }, &data)?;
                     // Angle brackets keep a name with spaces in one link.
                     md.push(format!("![Picture {pictures}](<{folder}/{name}>)"));
                 }
@@ -148,8 +145,94 @@ pub fn write(d: &Doc, order: &[usize], path: &str, progress: &mut dyn FnMut(usiz
         text.push_str(block);
     }
     text.push('\n');
-    std::fs::write(out, text).map_err(|e| format!("Couldn't write {path}: {e}"))?;
+    put.place()?;
+    crate::convert::replace_file(out, text.as_bytes()).map_err(|e| format!("Couldn't write {path}: {e}"))?;
+    put.done = true;
     Ok(pictures)
+}
+
+/// The pictures that go with a Markdown file: written beside where they'll be, then put in place all together. Until
+/// the Markdown file itself is written (`done`), dropping this puts everything back as it was.
+struct Pictures {
+    dir: std::path::PathBuf,
+    /// The Markdown file being replaced, if there's one: the pictures it shows are its own and are replaced with it.
+    /// Any other that's there is someone else's, and the new one gets another name.
+    was: String,
+    made_dir: bool,
+    files: Vec<Staged>,
+    done: bool,
+}
+
+struct Staged {
+    /// Written here first,
+    new: String,
+    /// for here;
+    to: String,
+    /// what was there, moved aside.
+    old: Option<String>,
+    placed: bool,
+}
+
+impl Pictures {
+    /// Writes picture number `n` and returns the name it will have.
+    fn add(&mut self, n: usize, ext: &str, data: &[u8]) -> Result<String, String> {
+        if !self.dir.is_dir() {
+            std::fs::create_dir_all(&self.dir).map_err(|e| format!("Couldn't make {}: {e}", self.dir.display()))?;
+            self.made_dir = true;
+        }
+        let folder = self.dir.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+        let (at, name) = (1..)
+            .map(|k| if k == 1 { format!("picture-{n}.{ext}") } else { format!("picture-{n} ({k}).{ext}") })
+            .map(|name| (self.dir.join(&name), name))
+            .find(|(at, name)| !at.exists() || self.was.contains(&format!("(<{folder}/{name}>)")))
+            .ok_or("no name is free")?;
+        let to = at.to_string_lossy().into_owned();
+        let new = crate::engine::beside(&to)?;
+        self.files.push(Staged { new: new.clone(), to, old: None, placed: false });
+        std::fs::write(&new, data).map_err(|e| format!("Couldn't write {}: {e}", at.display()))?;
+        Ok(name)
+    }
+
+    fn place(&mut self) -> Result<(), String> {
+        for f in &mut self.files {
+            let said = |e: std::io::Error| format!("Couldn't write {}: {e}", f.to);
+            if let Ok(there) = std::fs::metadata(&f.to) {
+                if there.permissions().readonly() {
+                    return Err(format!("Couldn't write {}: it's read-only.", f.to));
+                }
+                let aside = crate::engine::beside(&f.to)?;
+                if let Err(e) = crate::engine::rename_new(&f.to, &aside) {
+                    let _ = std::fs::remove_file(&aside);
+                    return Err(said(e));
+                }
+                f.old = Some(aside);
+            }
+            crate::engine::rename_new(&f.new, &f.to).map_err(said)?;
+            f.placed = true;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Pictures {
+    fn drop(&mut self) {
+        for f in &self.files {
+            if self.done {
+                if let Some(old) = &f.old {
+                    let _ = std::fs::remove_file(old);
+                }
+                continue;
+            }
+            let _ = std::fs::remove_file(if f.placed { &f.to } else { &f.new });
+            if let Some(old) = &f.old {
+                let _ = std::fs::rename(old, &f.to);
+            }
+        }
+        // (Only when it's empty.)
+        if !self.done && self.made_dir {
+            let _ = std::fs::remove_dir(&self.dir);
+        }
+    }
 }
 
 #[cfg(test)]

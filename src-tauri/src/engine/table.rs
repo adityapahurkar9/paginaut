@@ -124,17 +124,44 @@ impl Table {
 /// Cell styles: 0 plain, 1 a percentage (12%), 2 one with decimals (12.50%).
 const STYLES: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="3"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="9" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/><xf numFmtId="10" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>"#;
 
-/// An Excel workbook with a sheet per table (names up to 31 characters, as Excel allows).
+/// Sheet names as Excel takes them: without the characters it doesn't allow, up to 31 long, and no two the same
+/// (capitals don't tell them apart), or it calls the file damaged. A second "Page 1" is "Page 1 (2)".
+fn sheet_names(wanted: &[String]) -> Vec<String> {
+    let mut taken = std::collections::HashSet::new();
+    let mut out = Vec::with_capacity(wanted.len());
+    // Up to `n` of the units Excel counts in (UTF-16).
+    let cut = |s: &str, n: usize| -> String {
+        let mut left = n;
+        s.chars().take_while(|c| left.checked_sub(c.len_utf16()).map(|l| left = l).is_some()).collect()
+    };
+    for name in wanted {
+        let clean: String = name.chars().filter(|c| !"[]:*?/\\".contains(*c)).collect();
+        let clean = cut(clean.trim_matches('\''), 31);
+        let clean = if clean.trim().is_empty() { "Sheet".to_string() } else { clean };
+        let mut pick = clean.clone();
+        let mut n = 2;
+        while !taken.insert(pick.to_lowercase()) {
+            let end = format!(" ({n})");
+            pick = format!("{}{end}", cut(&clean, 31 - end.len()));
+            n += 1;
+        }
+        out.push(pick);
+    }
+    out
+}
+
+/// An Excel workbook with a sheet per table (named as `sheet_names` says).
 pub fn workbook(tables: &[(String, &Table)]) -> Vec<u8> {
     let n = tables.len().max(1);
     let mut types = String::from(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>"#);
     let mut sheets = String::new();
     let mut rels = String::from(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#);
     let mut files: Vec<(String, String)> = Vec::new();
+    let names = sheet_names(&tables.iter().map(|t| t.0.clone()).collect::<Vec<_>>());
     for i in 1..=n {
         types.push_str(&format!(r#"<Override PartName="/xl/worksheets/sheet{i}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>"#));
-        let name: String = tables.get(i - 1).map_or("Sheet1", |t| t.0.as_str()).chars().filter(|c| !"[]:*?/\\".contains(*c)).take(31).collect();
-        sheets.push_str(&format!(r#"<sheet name="{}" sheetId="{i}" r:id="rId{i}"/>"#, xml(&name)));
+        let name = names.get(i - 1).map_or("Sheet1", |n| n.as_str());
+        sheets.push_str(&format!(r#"<sheet name="{}" sheetId="{i}" r:id="rId{i}"/>"#, xml(name)));
         rels.push_str(&format!(r#"<Relationship Id="rId{i}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet{i}.xml"/>"#));
         let body = tables.get(i - 1).map_or_else(
             || r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData/></worksheet>"#.to_string(),
@@ -413,6 +440,17 @@ mod tests {
         if let Ok(out) = std::env::var("PAGINAUT_XLSX_OUT") {
             std::fs::write(out, book).unwrap();
         }
+    }
+
+    #[test]
+    fn sheets_have_names_of_their_own() {
+        let names = |w: &[&str]| sheet_names(&w.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(names(&["Page 1", "Page 1 (2)", "Page 1", "PAGE 1"]), ["Page 1", "Page 1 (2)", "Page 1 (3)", "PAGE 1 (4)"]);
+        assert_eq!(names(&["a/b", "ab", "", "*"]), ["ab", "ab (2)", "Sheet", "Sheet (2)"]);
+        let long = "x".repeat(40);
+        let two = names(&[&long, &long]);
+        assert_eq!((two[0].len(), two[1].len()), (31, 31));
+        assert!(two[1].ends_with(" (2)"));
     }
 
     #[test]

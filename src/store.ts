@@ -7,6 +7,7 @@ import { api, type Attachment, type DocInfo, type OutlineItem } from "./api";
 import type { FitMode, LayoutMode, ViewState, Viewer } from "./render/Viewer";
 import { renderer } from "./render/RenderManager";
 import type { SearchState } from "./search";
+import { Drafts } from "./drafts";
 import { History, identity, isIdentity, type Edits } from "./edits";
 
 // ---------------------------------------------------------------- persistence
@@ -15,6 +16,7 @@ import { History, identity, isIdentity, type Edits } from "./edits";
 const CASELESS_PATHS = /Windows/.test(navigator.userAgent);
 /** A path as it is compared, and as it keys what's remembered per file. */
 export const pathKey = (p: string) => (CASELESS_PATHS ? p.toLowerCase() : p);
+export const isMarkdown = (path: string) => /\.(md|markdown)$/i.test(path);
 /** The two paths name the same file. */
 export const samePath = (a: string, b: string) => pathKey(a) === pathKey(b);
 
@@ -205,6 +207,7 @@ function saveRecent() {
   save("paginaut.recent", { list: recent.value });
 }
 
+/** Puts a file first in Recent. `opened` only when it's really opened: what else is remembered keeps the time it was. */
 export function rememberFile(path: string, patch: Partial<RecentFile>) {
   const list = recent.value.filter((r) => !samePath(r.path, path));
   const prev = recent.value.find((r) => samePath(r.path, path));
@@ -275,6 +278,8 @@ export class Tab {
   /** Book mode page numbers. */
   bookInfo = signal<{ page: number; total: number; approx: boolean; spread?: boolean } | null>(null);
   saving = signal(false);
+  /** Text typed on its pages that isn't in the document yet, and edits on their way there. */
+  readonly drafts = new Drafts();
   /** Form fields or annotations changed in memory (not yet saved). */
   docChanged = signal(false);
   /** Form fields in the PDF (null until checked). */
@@ -414,57 +419,55 @@ export function askSecret(title: string, text: string, label: string, ok: string
 }
 
 let toastTimer = 0;
-// Edits on their way to the document (a form field's text, a text box, a paragraph): Save and closing wait for them,
-// so what's typed is what's saved.
-const pendingEdits = new Set<Promise<unknown>>();
-/** Counts `p` as an edit under way until it settles. One that fails, or comes to `false`, wasn't taken in: whoever waits
- *  for it is told (settleEdits), so nothing is called saved without it. */
-export function trackEdit<T>(p: Promise<T>): Promise<T> {
-  pendingEdits.add(p);
-  const done = () => pendingEdits.delete(p);
-  p.then(done, done);
-  return p;
+/** Says why an edit wasn't taken in, and keeps that for what it stops (Save says it again). */
+export function editFailed(tab: Tab, text: string, ms?: number) {
+  tab.drafts.why = text;
+  showToast(text, ms);
 }
-/** Boxes still open with text that couldn't be put into their tab's document. Focused or not, it isn't in there. */
-const keptText = new Map<HTMLElement, Tab>();
-/** Remembers such a box, or (no tab) that it's gone or its text is in. */
-export function keepText(box: HTMLElement, tab: Tab | null) {
-  if (tab) keptText.set(box, tab);
-  else keptText.delete(box);
-}
-/** Hands the field, text box or paragraph being typed in to the document (as leaving it does) and waits for every edit
- *  under way. Without this, Ctrl+S saved without the text still in the field, which went on showing it. False when one
- *  of them couldn't be taken in (which has been said, by whoever made it). Text that couldn't be before is tried
- *  again: `tab`'s, or every tab's. */
-export async function settleEdits(tab?: Tab): Promise<boolean> {
+/** The field or box on `tab`'s pages being typed in, if any. */
+function typedIn(tab?: Tab): HTMLElement | null {
   const el = document.activeElement as HTMLElement | null;
-  if (el?.closest?.(".fw, .an-edit, .te-edit")) el.blur();
-  for (const [box, t] of [...keptText]) if (!tab || t === tab) box.dispatchEvent(new FocusEvent("blur"));
-  let taken = true;
-  while (pendingEdits.size) for (const r of await Promise.allSettled([...pendingEdits])) if (r.status === "rejected" || r.value === false) taken = false;
-  return taken;
+  return el?.closest?.(".fw, .an-edit, .te-edit") && (!tab || tab === activeTab.value) ? el : null;
+}
+/** Something is being typed on `tab`'s pages, or was and isn't in the document yet. */
+export function typing(tab: Tab): boolean {
+  const el = typedIn(tab);
+  return (!!el && el.tagName !== "BUTTON") || tab.drafts.all().length > 0;
+}
+/** Takes what's typed on `tab`'s pages (or every tab's) into the document, as leaving the field does, and waits for its
+ *  edits under way. Without this, Ctrl+S saved without the text still in the field, which went on showing it. False
+ *  when something couldn't be taken in (which has been said); text that couldn't be before is tried again. */
+export async function settleEdits(tab?: Tab): Promise<boolean> {
+  typedIn(tab)?.blur();
+  return (await Promise.all((tab ? [tab] : tabs.value).map((t) => t.drafts.settle()))).every((taken) => taken);
 }
 /** As settleEdits, before closing: what's still being typed counts as unsaved, so it's asked about. Not for ever: a
  *  document whose engine doesn't answer can still be closed. */
 async function settleToClose(tab?: Tab): Promise<boolean> {
   let timer = 0;
-  const taken = await Promise.race([settleEdits(tab), new Promise<boolean>((r) => (timer = window.setTimeout(() => r(true), 5000)))]);
+  // (Text waiting for a save that takes longer isn't in the document: that's asked about.)
+  const waiting = () => (tab ? [tab] : tabs.value).some((t) => t.drafts.held && t.drafts.all().length);
+  const taken = await Promise.race([settleEdits(tab), new Promise<boolean>((r) => (timer = window.setTimeout(() => r(!waiting()), 5000)))]);
   clearTimeout(timer);
   return taken;
 }
-/** Takes in what's still being typed before `tab`, or the whole window, closes. If it can't be, asks; false: stay open. */
+/** Takes in what's still being typed before `tab`, or the whole window, closes. If it can't be, asks; false: stay open.
+ *  Closing without it leaves it where it is until the tab has closed: whoever closes says so when it doesn't after all
+ *  (stayOpen). */
 export async function readyToClose(tab?: Tab): Promise<boolean> {
   if (await settleToClose(tab)) return true;
-  // (Typed in another tab, which stays: its own box keeps it.)
-  if (tab && tab !== activeTab.value && ![...keptText.values()].includes(tab)) return true;
   const go = await ask("Close without your last change?", "What you typed last couldn't be put into the document.", [
     { label: "Stay open", value: "stay", primary: true },
     { label: "Close without it", value: "close" },
   ]);
   if (go !== "close") return false;
-  // Its box is still open with the text in it: left out, as Esc does.
-  for (const [box, t] of [...keptText]) if (!tab || t === tab) box.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+  for (const t of tab ? [tab] : tabs.value) t.drafts.leaveOut(true);
   return true;
+}
+/** The tab, or the whole window, isn't closing after all: what was to be left out counts again. False, to answer with. */
+export function stayOpen(tab?: Tab): false {
+  for (const t of tab ? [tab] : tabs.value) t.drafts.leaveOut(false);
+  return false;
 }
 
 export function showToast(text: string, ms = 2600) {
@@ -545,7 +548,7 @@ function ready(tab: Tab, info: DocInfo) {
     tab.edits.value = identity(info.pageCount);
     tab.status.value = "ready";
   });
-  rememberFile(tab.path, { pages: info.pageCount });
+  rememberFile(tab.path, { pages: info.pageCount, opened: Date.now() });
   // Said once on opening too: the bar offering to save it isn't shown in Read and Book mode.
   if (info.repaired) showToast("This e-book is a PDF converted page by page: shown with its pages as made.", 6000);
   api.pageSizes(info.docId).then((s) => (tab.sizes.value = s)).catch(() => {});
@@ -565,8 +568,8 @@ export async function closeTab(tab: Tab, opts: { save?: (tab: Tab) => Promise<bo
       { label: "Don't save", value: "discard" },
       { label: "Cancel", value: "cancel" },
     ]);
-    if (choice === "cancel") return false;
-    if (choice === "save" && !(await (opts.save ?? saveHook)(tab))) return false;
+    if (choice === "cancel") return stayOpen(tab);
+    if (choice === "save" && !(await (opts.save ?? saveHook)(tab))) return stayOpen(tab);
   }
   closeTabNow(tab);
   return true;
@@ -586,7 +589,7 @@ export function closeTabNow(tab: Tab, keepDoc = false) {
   const list = tabs.value;
   const i = list.indexOf(tab);
   if (i < 0) return;
-  for (const [box, t] of [...keptText]) if (t === tab) keptText.delete(box);
+  tab.drafts.clear();
   if (tab.viewer) {
     rememberFile(tab.path, { view: tab.viewer.viewState() });
     tab.viewer.destroy();
