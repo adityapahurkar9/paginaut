@@ -975,7 +975,9 @@ themselves (docs/PLAY-DATA-SAFETY.md stays "no data collected").
       .sig; latest.json; addons.json) and release/android/Paginaut_0.6.12.aab. tools/test-all.ps1, functions-test.mjs (118),
       app-test.mjs (61) and staged_release passed; the .deb's and the AppImage's command line start in Ubuntu 22.04. The
       Android bundle wasn't tried on a device
-- [ ] Publish v0.9.21 and android-v0.6.12 on GitHub; upload 0.6.12 to Google Play
+- [x] Published 2026-12-24: v0.9.21 as the latest GitHub release (releases/latest/download/latest.json checked: 0.9.21,
+      all three platforms) and android-v0.6.12 (the Play bundle only; not latest)
+- [ ] Play upload of 0.6.12
 - [ ] veraPDF over the PDF/A results with MuPDF 1.28.7
 - When MuPDF changes, delete native/mupdf/build in the WSL checkouts first (~/paginaut, 22.04's /root/paginaut-release):
   make goes by dates, and a release's older files keep objects of the version before. Done for 1.28.7
