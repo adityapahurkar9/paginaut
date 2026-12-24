@@ -13,18 +13,18 @@
   "license": "AGPL-3.0-or-later",
   "devDependencies": {
     "@tauri-apps/cli": "^2.12.6",
-    "@types/node": "^26.6.3",
+    "@types/node": "^26.6.11",
     "esbuild": "^0.28.2",
-    "mupdf": "^1.28.1",
+    "mupdf": "^1.28.6",
     "typescript": "^7.0.2"
   },
   "dependencies": {
-    "@preact/signals": "^2.11.3",
+    "@preact/signals": "^2.11.4",
     "@tauri-apps/api": "^2.12.5",
     "@tauri-apps/plugin-dialog": "^2.8.4",
     "@tauri-apps/plugin-opener": "^2.7.3",
-    "lucide-preact": "^1.48.0",
-    "preact": "^11.0.1"
+    "lucide-preact": "^1.82.0",
+    "preact": "^11.2.0"
   },
   "productName": "Paginaut"
 }
