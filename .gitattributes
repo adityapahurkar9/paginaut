@@ -5,3 +5,6 @@ src-tauri/tests/fixtures/** -text
 *.sh text eol=lf
 *.desktop text eol=lf
 src-tauri/linux/paginaut-cli text eol=lf
+
+# Applied to MuPDF's source, which has Linux line endings.
+native/patches/*.patch -text

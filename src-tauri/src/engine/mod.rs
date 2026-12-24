@@ -1,6 +1,7 @@
 //! Document engine: owns open documents, caches, and the worker pool.
 
 pub mod ffi;
+pub mod leftovers;
 pub mod mupdf;
 pub mod ocr;
 mod pdfhtml;
@@ -346,6 +347,24 @@ pub struct Paragraph {
     /// The text in runs of one style ([text, 1 bold | 2 italic]) when it mixes them; empty when it doesn't.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub u: Vec<(String, u8)>,
+    /// How wide new text can be before it wraps, where that's more than the paragraph is (see paragraphs_to_edit); else 0.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub room: f32,
+}
+
+fn is_zero(v: &f32) -> bool {
+    *v == 0.0
+}
+
+/// How wide the one-line, left-aligned text `r` of size `s` can grow before it meets one of `others` beside it or the
+/// page's right margin (as wide as the left one, 72 pt at most). 0 when it can't.
+fn room_beside(r: &[f32; 4], s: f32, page_w: f32, others: &[[f32; 4]]) -> f32 {
+    let mut right = page_w - r[0].clamp(18.0, 72.0);
+    // What's level with the text, or with its letters' tails and accents.
+    for o in others.iter().filter(|o| o[1] < r[3] && o[3] > r[1] && o[2] > r[2] && o[0] > (r[0] + r[2]) / 2.0) {
+        right = right.min(o[0] - s * 0.5);
+    }
+    if right > r[2] + s { right - r[0] } else { 0.0 }
 }
 
 /// A paragraph's new text, with the paragraph as it was found (the text goes from its lines). With `runs`, the
@@ -390,6 +409,8 @@ pub struct Redacted {
     pub pages: usize,
     pub marks: usize,
     pub left: usize,
+    /// What to look for in the rest of the document (see Engine::leftovers); empty after covering.
+    pub terms: leftovers::Terms,
 }
 
 /// What Sanitize took out.
@@ -921,8 +942,32 @@ impl Doc {
         serde_json::from_str(&self.list(index, 0)?.paragraphs_json(&b)?).map_err(|e| e.to_string())
     }
 
-    /// Replaces a paragraph's text on page `index` (one undo step), laid out in its box with its
-    /// size, spacing, colour and alignment, in its own font where that has the letters.
+    /// The same, with the room beside each line of text on its own: a title made longer goes on along its line, instead
+    /// of wrapping onto the text under it.
+    pub fn paragraphs_to_edit(&self, index: usize) -> Result<Vec<Paragraph>, String> {
+        let mut list = self.paragraphs(index)?;
+        if !list.iter().any(|p| p.l.len() == 1 && p.a == "l") {
+            return Ok(list);
+        }
+        let b = self.bounds(index)?;
+        // (Neither is worth failing for: the text then keeps its width.)
+        let (Ok(tables), Ok(pictures)) = (self.tables(index), self.pictures(index, false)) else { return Ok(list) };
+        let mut others: Vec<[f32; 4]> = list.iter().map(|p| p.r).collect();
+        others.extend(pictures.iter().map(|p| p.r));
+        others.extend(tables.iter().map(|t| t.r));
+        for p in &mut list {
+            let (cx, cy) = ((p.r[0] + p.r[2]) / 2.0, (p.r[1] + p.r[3]) / 2.0);
+            // A table's cell stays in its column.
+            let in_table = tables.iter().any(|t| cx >= t.r[0] && cx <= t.r[2] && cy >= t.r[1] && cy <= t.r[3]);
+            if p.l.len() == 1 && p.a == "l" && !in_table {
+                p.room = room_beside(&p.r, p.s, b[2] - b[0], &others);
+            }
+        }
+        Ok(list)
+    }
+
+    /// Replaces a paragraph's text on page `index` (one undo step), laid out in its box (or the room beside it) with
+    /// its size, spacing, colour and alignment, in its own font where that has the letters.
     pub fn edit_text(&self, index: usize, e: &TextEdit) -> Result<(), String> {
         self.took_out.store(true, Ordering::Release);
         let p = &e.para;
@@ -967,7 +1012,7 @@ impl Doc {
         let lines: Vec<[f32; 4]> = p.l.iter().map(|l| [l[0], l[1], l[2], l[3]]).collect();
         let first = p.l.first().ok_or("That paragraph has no lines.")?;
         // A little room on the right, so a line that just fitted still does.
-        let width = (p.r[2] - p.r[0]) + size * 0.3;
+        let width = ((p.r[2] - p.r[0]) + size * 0.3).max(p.room);
         let probe = [(first[0] + first[2]) / 2.0, (first[1] + first[3]) / 2.0];
         {
             let mut inner = self.inner.lock();
@@ -1171,7 +1216,8 @@ impl Doc {
     /// only covers it; boxes in `rgb`, with `label` in them if not empty.
     pub fn redact_apply(&self, cover: bool, rgb: [f32; 3], label: &str) -> Result<Redacted, String> {
         let pages = self.redaction_pages()?;
-        let mut out = Redacted { pages: 0, marks: 0, left: 0 };
+        let mut out = Redacted { pages: 0, marks: 0, left: 0, terms: Default::default() };
+        let mut removed = Vec::new();
         if pages.is_empty() {
             return Ok(out);
         }
@@ -1180,7 +1226,8 @@ impl Doc {
         let res = (|| -> Result<(), String> {
             for &(i, _) in &pages {
                 let page = self.page(&mut inner, i)?;
-                let (n, left) = page.redact_apply(cover, rgb, label)?;
+                let (n, left, text) = page.redact_apply(cover, rgb, label)?;
+                removed.push(text);
                 out.pages += 1;
                 out.marks += n;
                 out.left += left;
@@ -1195,8 +1242,14 @@ impl Doc {
             }
         }
         drop(inner);
+        out.terms = leftovers::terms(removed.iter().map(String::as_str));
         self.content_changed();
         Ok(out)
+    }
+
+    /// Text beside what the pages show (see fo_pdf_elsewhere_json).
+    fn elsewhere_json(&self) -> Result<String, String> {
+        self.inner.lock().doc.elsewhere_json()
     }
 
     /// Takes out (one undo step): what & 1 metadata, 2 scripts, 4 attached files, 8 comments, 16 hidden text.
@@ -2545,6 +2598,56 @@ impl Engine {
         Ok(v)
     }
 
+    /// Where words that were removed still are in the document: on its pages, and beside them (see leftovers.rs).
+    /// Engine::cancel(sid) stops it ("stopped").
+    pub fn leftovers(self: &Arc<Self>, doc: DocId, words: &[String], sid: u64) -> Result<leftovers::Leftovers, String> {
+        let mut out = leftovers::Leftovers::default();
+        if words.is_empty() {
+            return Ok(out);
+        }
+        let finder = Arc::new(leftovers::Finder::new(words));
+        let json = self.doc(doc)?.elsewhere_json()?;
+        let elsewhere: Vec<leftovers::Elsewhere> = serde_json::from_str(&json).map_err(|e| e.to_string())?;
+        out.places = elsewhere.iter().filter_map(|e| finder.place(e)).collect();
+        type Found = (Vec<(usize, Vec<String>)>, Vec<usize>);
+        let pages: Arc<Mutex<Found>> = Arc::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let to = pages.clone();
+        self.scan_pages(
+            doc,
+            0,
+            sid,
+            move |i, src| {
+                // A page that can't be read is told apart: "nothing found" would say it was looked at.
+                match src.list(i).and_then(|(list, _)| Ok(list.text()?.all())) {
+                    Ok(text) => {
+                        let has = finder.in_text(&text);
+                        if !has.is_empty() {
+                            to.lock().0.push((i, has));
+                        }
+                    }
+                    Err(_) => to.lock().1.push(i),
+                }
+                Ok(true)
+            },
+            |_, _| {},
+            move |complete, _, error| {
+                let _ = tx.send((complete, error));
+            },
+        )?;
+        let (complete, error) = rx.recv().map_err(|_| "stopped".to_string())?;
+        if let Some(e) = error {
+            return Err(e);
+        }
+        if !complete {
+            return Err("stopped".into());
+        }
+        (out.pages, out.unread) = std::mem::take(&mut *pages.lock());
+        out.pages.sort();
+        out.unread.sort();
+        Ok(out)
+    }
+
     /// Streams every page's reflow content (see fo_reflow_json), starting at `start`.
     pub fn reflow(
         self: &Arc<Self>,
@@ -2835,6 +2938,122 @@ fn render_now(d: &Doc, req: &RenderReq, ctl: &Ctl) -> Result<Option<Rendered>, S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Runs each step on a thread that ends with it (form_scripts_outlive_the_thread_that_started_them).
+    struct Alone<'a>(&'a Mutex<Vec<Vec<u8>>>);
+
+    impl Alone<'_> {
+        fn run<T: Send>(&self, f: impl FnOnce() -> T + Send) -> T {
+            std::thread::scope(|s| {
+                let out = s.spawn(f).join().unwrap();
+                s.spawn(|| self.0.lock().extend((0..48).map(|_| vec![0xDDu8; 16 << 10]))).join().unwrap();
+                out
+            })
+        }
+    }
+
+    /// A form's scripts run on whichever thread asks, after the ones that turned them on or ran them before have ended:
+    /// each thread has a MuPDF context of its own, and MuPDF kept using the first one's (build-mupdf.ps1 patches that).
+    #[test]
+    fn room_beside_a_line() {
+        let title = [60.0, 60.0, 170.0, 90.0];
+        let under = [60.0, 100.0, 400.0, 300.0];
+        // To the right margin, as wide as the left one; not past what's beside it; none when that's close.
+        assert_eq!(room_beside(&title, 24.0, 595.0, &[title, under]), 595.0 - 60.0 - 60.0);
+        assert_eq!(room_beside(&title, 24.0, 595.0, &[title, under, [300.0, 70.0, 350.0, 80.0]]), 300.0 - 12.0 - 60.0);
+        assert_eq!(room_beside(&title, 24.0, 595.0, &[title, [180.0, 70.0, 350.0, 80.0]]), 0.0);
+        // A picture behind the text isn't beside it.
+        assert_eq!(room_beside(&title, 24.0, 595.0, &[title, [0.0, 0.0, 595.0, 842.0]]), 475.0);
+        assert_eq!(room_beside(&[60.0, 60.0, 550.0, 90.0], 24.0, 595.0, &[]), 0.0);
+    }
+
+    #[test]
+    fn form_scripts_outlive_the_thread_that_started_them() {
+        let dir = std::env::temp_dir().join(format!("paginaut-scripts-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("form.pdf");
+        std::fs::write(
+            &file,
+            "%PDF-1.7
+1 0 obj <</Type/Catalog/Pages 2 0 R/AcroForm<</Fields[4 0 R 5 0 R]/CO[5 0 R]/DA(/Helv 11 Tf 0 g)/DR<</Font<</Helv 6 0 R>>>>>>>> endobj
+2 0 obj <</Type/Pages/Kids[3 0 R]/Count 1>> endobj
+3 0 obj <</Type/Page/Parent 2 0 R/MediaBox[0 0 300 300]/Annots[4 0 R 5 0 R]>> endobj
+4 0 obj <</Type/Annot/Subtype/Widget/P 3 0 R/F 4/Rect[20 200 200 220]/FT/Tx/T(qty)/V(1)/DA(/Helv 11 Tf 0 g)/AA<</F<</S/JavaScript/JS(event.value = \"No. \" + event.value;)>>>>>> endobj
+5 0 obj <</Type/Annot/Subtype/Widget/P 3 0 R/F 4/Rect[20 100 200 120]/FT/Tx/T(total)/DA(/Helv 11 Tf 0 g)/AA<</C<</S/JavaScript/JS(event.value = 2 * this.getField\\(\"qty\"\\).value;)>>>>>> endobj
+6 0 obj <</Type/Font/Subtype/Type1/BaseFont/Helvetica>> endobj
+trailer <</Root 1 0 R/Size 7>>
+%%EOF
+",
+        )
+        .unwrap();
+        let engine = Engine::new(1, 16 << 20).unwrap();
+        // Each step on a thread of its own, which has ended before the next. What its context leaves free is taken and
+        // written over, or the next thread's could land in the same place and hide a use of the old one.
+        let taken = Mutex::new(Vec::new());
+        let alone = Alone(&taken);
+        for _ in 0..3 {
+            let id = alone.run(|| engine.open(file.to_str().unwrap()).unwrap().doc_id);
+            let d = engine.doc(id).unwrap();
+            assert_eq!(alone.run(|| d.forms_init().unwrap().fields), 2);
+            for n in 2..12 {
+                assert!(alone.run(|| d.widget_set(0, 4, &n.to_string()).unwrap().accepted));
+                let fields: Vec<serde_json::Value> = serde_json::from_str(&alone.run(|| d.widgets_json(0).unwrap())).unwrap();
+                assert_eq!((fields[0]["fv"].as_str(), fields[1]["v"].as_str()), (Some(format!("No. {n}").as_str()), Some((2 * n).to_string().as_str())));
+            }
+            alone.run(move || drop(d));
+            alone.run(|| engine.close(id));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A script that makes `event` throw when it's read or written counts as no script: it ended the whole program
+    /// (build-mupdf.ps1 patches MuPDF).
+    #[test]
+    fn a_form_script_that_breaks_its_event_does_no_harm() {
+        let dir = std::env::temp_dir().join(format!("paginaut-event-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = Engine::new(1, 16 << 20).unwrap();
+        let throws = "function() { throw 1; }";
+        let scripts = [
+            format!("Object.defineProperty(event, \"value\", {{get: {throws}}});"),
+            format!("Object.defineProperty(event, \"value\", {{set: {throws}}});"),
+            "Object.defineProperty(event, \"value\", {get: function() { for (;;) ; }});".to_string(),
+            format!("Object.defineProperty(event, \"rc\", {{get: {throws}, set: {throws}}});"),
+            format!("Object.defineProperty(event, \"change\", {{get: {throws}, set: {throws}}});"),
+            format!("event.value = {{toString: {throws}}}; event.change = event.value; event.rc = event.value;"),
+        ];
+        for (i, js) in scripts.iter().enumerate() {
+            let js = js.replace('(', "\\(").replace(')', "\\)");
+            let action = format!("<</S/JavaScript/JS({js})>>");
+            let file = dir.join(format!("{i}.pdf"));
+            std::fs::write(
+                &file,
+                format!(
+                    "%PDF-1.7
+1 0 obj <</Type/Catalog/Pages 2 0 R/AcroForm<</Fields[4 0 R]/CO[4 0 R]/DA(/Helv 11 Tf 0 g)/DR<</Font<</Helv 5 0 R>>>>>>>> endobj
+2 0 obj <</Type/Pages/Kids[3 0 R]/Count 1>> endobj
+3 0 obj <</Type/Page/Parent 2 0 R/MediaBox[0 0 300 300]/Annots[4 0 R]>> endobj
+4 0 obj <</Type/Annot/Subtype/Widget/P 3 0 R/F 4/Rect[20 200 200 220]/FT/Tx/T(q)/V(1)/DA(/Helv 11 Tf 0 g)/AA<</F{action}/K{action}/V{action}/C{action}>>>> endobj
+5 0 obj <</Type/Font/Subtype/Type1/BaseFont/Helvetica>> endobj
+trailer <</Root 1 0 R/Size 6>>
+%%EOF
+"
+                ),
+            )
+            .unwrap();
+            let id = engine.open(file.to_str().unwrap()).unwrap().doc_id;
+            let d = engine.doc(id).unwrap();
+            assert_eq!(d.forms_init().unwrap().fields, 1);
+            let value = || serde_json::from_str::<Vec<serde_json::Value>>(&d.widgets_json(0).unwrap()).unwrap()[0]["v"].as_str().unwrap().to_string();
+            assert_eq!(value(), "1", "script {i}");
+            // (Which value stays is the script's doing: here only that typing and reading go on working.)
+            d.widget_set(0, 4, "7").unwrap();
+            value();
+            drop(d);
+            engine.close(id);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[cfg(windows)]
     #[test]

@@ -90,8 +90,11 @@ window.addEventListener("blur", () => close(false));
 
 /** For the command palette: opens the switcher shown, for picking with the mouse or arrows and Enter. */
 export function openSwitcher() {
-  open(false);
-  if (state.value) state.value = { ...state.value, shown: true };
+  // (After the key that chose the command: the same Enter, going on to switcherKey, would pick a tab at once.)
+  setTimeout(() => {
+    open(false);
+    if (state.value) state.value = { ...state.value, shown: true };
+  });
 }
 
 function describe(key: string): { icon: preact.ComponentChild; name: string; sub: string; dirty: boolean; tab: Tab | null } {

@@ -1,5 +1,5 @@
 # Builds MuPDF's static libraries (Release, x64) with MSBuild.
-# Source: MuPDF 1.28.5 (mupdf-1.28.5-source from mupdf.com/releases) unpacked into
+# Source: MuPDF 1.28.7 (mupdf-1.28.7-source from mupdf.com/releases) unpacked into
 # native/mupdf; it isn't kept in the repository.
 # Output: native/mupdf/platform/win32/x64/Release/*.lib
 #
@@ -119,6 +119,219 @@ if (-not $src.Contains("mark_change(")) {
     "`telse if (flag == FIELD_CHANGE_INVALID && changes->num_obj > 1)`n`t`tchanges->obj_changes[1] |= flag;`n}`n"
   $src = $writes.Replace($src, 'mark_change(changes, $1, $2);').Replace($at, $at + $fn)
   Set-Content $xref $src -NoNewline
+}
+
+# A document's form scripts keep the context of the thread that turned them on: in the script state, for its memory, and
+# for its console. Paginaut has a context per thread, freed when the thread ends: the next script then used freed memory
+# (the app crashed with a form open). All three now go through the script state, which takes the caller's context each
+# time scripts are run or dropped.
+$js = Join-Path $root "source\pdf\pdf-js.c"
+$form = Join-Path $root "source\pdf\pdf-form.c"
+$src = Get-Content $js -Raw
+if (-not $src.Contains("pdf_js_rebind(")) {
+  $f = Get-Content $form -Raw
+  $edits = @(
+    @("`treturn fz_realloc_no_throw(actx, ptr, n);", "`treturn fz_realloc_no_throw(((pdf_js *)actx)->ctx, ptr, n);"),
+    @("js_newstate(pdf_js_alloc, ctx, 0);", "js_newstate(pdf_js_alloc, js, 0);"),
+    @("js->console_user = js->ctx;", "js->console_user = js;"),
+    @("`tfz_context *ctx = user;`n`tfz_write_string(ctx, fz_stddbg(ctx), `"--- clear console ---\n`");", "`tfz_context *ctx = ((pdf_js *)user)->ctx;`n`tfz_write_string(ctx, fz_stddbg(ctx), `"--- clear console ---\n`");"),
+    @("`tfz_context *ctx = user;`n`tfz_write_string(ctx, fz_stddbg(ctx), message);", "`tfz_context *ctx = ((pdf_js *)user)->ctx;`n`tfz_write_string(ctx, fz_stddbg(ctx), message);"),
+    @("`tif (js)`n`t{`n`t`tif (js->console && js->console->drop)", "`tif (js)`n`t{`n`t`tjs->ctx = ctx;`n`t`tif (js->console && js->console->drop)"),
+    @("void pdf_enable_js(fz_context *ctx, pdf_document *doc)`n{`n`tif (!doc->js)", "/* Paginaut: the document's scripts, run with the caller's context from now on. */`npdf_js *pdf_js_rebind(fz_context *ctx, pdf_document *doc)`n{`n`tif (doc->js)`n`t`tdoc->js->ctx = ctx;`n`treturn doc->js;`n}`n`nvoid pdf_enable_js(fz_context *ctx, pdf_document *doc)`n{`n`tif (!doc->js)")
+  )
+  foreach ($e in $edits) {
+    if (($src.Length - $src.Replace($e[0], "").Length) -ne $e[0].Length) { throw "pdf-js.c changed: the script context patch needs another look ($($e[0]))" }
+    $src = $src.Replace($e[0], $e[1])
+  }
+  $uses = [regex]"pdf_js \*js = doc->js;"
+  $run = "pdf_js_execute(doc->js, buf, code, NULL);"
+  $at = "static void pdf_execute_js_action("
+  if ($uses.Matches($f).Count -ne 4 -or [regex]::Matches($f, "doc->js\b").Count -ne 7 -or -not $f.Contains($run) -or -not $f.Contains($at)) { throw "pdf-form.c changed: the script context patch needs another look" }
+  $f = $uses.Replace($f, "pdf_js *js = pdf_js_rebind(ctx, doc);").Replace($run, "pdf_js_execute(pdf_js_rebind(ctx, doc), buf, code, NULL);")
+  # (Declared where the first use is; the rest come after it.)
+  $f = $f.Replace($at, "pdf_js *pdf_js_rebind(fz_context *ctx, pdf_document *doc);`n`n" + $at)
+  Set-Content $form $f -NoNewline
+  Set-Content $js $src -NoNewline
+}
+
+# What a script left in `event` was read outside any try: one that makes that throw (a getter on event.value) reached
+# MuJS's abort(), and a PDF could close the app by being shown. A result that can't be read now counts as no script.
+$src = Get-Content $js -Raw
+if (-not $src.Contains("event_get(")) {
+  $f = Get-Content $form -Raw
+  $from = $src.IndexOf("void pdf_js_event_init(pdf_js *js,")
+  $to = $src.IndexOf("void pdf_js_execute(pdf_js *js,")
+  $calc = "if (strcmp(old_value, new_value))"
+  $sum = if ($from -ge 0 -and $to -gt $from) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::ASCII.GetBytes($src.Substring($from, $to - $from)))).Replace("-", "")
+  }
+  if ($sum -ne "C148F31833CC3C40702C926F4CE30F022DC5F2DB9E4A437E3D73AED229E8135C" -or -not $f.Contains($calc)) { throw "pdf-js.c changed: the script event patch needs another look" }
+  $fns = @'
+/* Paginaut: pushes a property of the event object; 0 (and nothing pushed) if a script made it throw. */
+static int event_get(js_State *J, const char *name)
+{
+	if (js_try(J))
+	{
+		js_pop(J, 1);
+		return 0;
+	}
+	js_getglobal(J, "event");
+	js_getproperty(J, -1, name);
+	js_endtry(J);
+	js_rot2(J);
+	js_pop(J, 1);
+	return 1;
+}
+
+static int event_get_boolean(js_State *J, const char *name, int def)
+{
+	if (event_get(J, name))
+	{
+		def = js_tryboolean(J, -1, def);
+		js_pop(J, 1);
+	}
+	return def;
+}
+
+static int event_get_integer(js_State *J, const char *name, int def)
+{
+	if (event_get(J, name))
+	{
+		def = js_tryinteger(J, -1, def);
+		js_pop(J, 1);
+	}
+	return def;
+}
+
+/* A copy of the property as text; NULL if it can't be read. */
+static char *event_get_string(pdf_js *js, const char *name)
+{
+	const char *text;
+	char *copy = NULL;
+	if (event_get(js->imp, name))
+	{
+		text = js_trystring(js->imp, -1, NULL);
+		if (text)
+			copy = fz_strdup(js->ctx, text);
+		js_pop(js->imp, 1);
+	}
+	return copy;
+}
+
+void pdf_js_event_init(pdf_js *js, pdf_obj *target, const char *value, int willCommit)
+{
+	js_State *J;
+	/* (volatile: changed after setjmp, read after longjmp.) */
+	pdf_obj * volatile held = NULL;
+
+	if (!js)
+		return;
+	J = js->imp;
+	if (js_try(J))
+	{
+		js_pop(J, 1);
+		pdf_drop_obj(js->ctx, held);
+		return;
+	}
+	js_getglobal(J, "event");
+	{
+		js_pushboolean(J, 1);
+		js_setproperty(J, -2, "rc");
+
+		js_pushboolean(J, willCommit);
+		js_setproperty(J, -2, "willCommit");
+
+		js_getregistry(J, "Field");
+		held = pdf_keep_obj(js->ctx, target);
+		js_newuserdata(J, "Field", held, field_finalize);
+		held = NULL;
+		js_setproperty(J, -2, "target");
+
+		js_pushstring(J, value);
+		js_setproperty(J, -2, "value");
+	}
+	js_pop(J, 1);
+	js_endtry(J);
+}
+
+int pdf_js_event_result(pdf_js *js)
+{
+	return js ? event_get_boolean(js->imp, "rc", 1) : 1;
+}
+
+int pdf_js_event_result_validate(pdf_js *js, char **newtext)
+{
+	int rc = pdf_js_event_result(js);
+	*newtext = js && rc ? event_get_string(js, "value") : NULL;
+	return rc;
+}
+
+void pdf_js_event_init_keystroke(pdf_js *js, pdf_obj *target, pdf_keystroke_event *evt)
+{
+	js_State *J;
+	if (!js)
+		return;
+	pdf_js_event_init(js, target, evt->value, evt->willCommit);
+	J = js->imp;
+	if (js_try(J))
+	{
+		js_pop(J, 1);
+		return;
+	}
+	js_getglobal(J, "event");
+	{
+		js_pushstring(J, evt->change);
+		js_setproperty(J, -2, "change");
+		js_pushnumber(J, evt->selStart);
+		js_setproperty(J, -2, "selStart");
+		js_pushnumber(J, evt->selEnd);
+		js_setproperty(J, -2, "selEnd");
+	}
+	js_pop(J, 1);
+	js_endtry(J);
+}
+
+int pdf_js_event_result_keystroke(pdf_js *js, pdf_keystroke_event *evt)
+{
+	int rc = pdf_js_event_result(js);
+	if (js && rc)
+	{
+		/* (The callers go on with both texts: what was typed stands in for one that can't be read.) */
+		evt->newChange = event_get_string(js, "change");
+		if (!evt->newChange)
+			evt->newChange = fz_strdup(js->ctx, evt->change);
+		evt->newValue = event_get_string(js, "value");
+		if (!evt->newValue)
+			evt->newValue = fz_strdup(js->ctx, evt->value);
+		evt->selStart = event_get_integer(js->imp, "selStart", 0);
+		evt->selEnd = event_get_integer(js->imp, "selEnd", 0);
+	}
+	return rc;
+}
+
+/* NULL if it can't be read. */
+char *pdf_js_event_value(pdf_js *js)
+{
+	return js ? event_get_string(js, "value") : NULL;
+}
+
+'@
+  $src = $src.Substring(0, $from) + $fns.Replace("`r`n", "`n") + "`n" + $src.Substring($to)
+  $f = $f.Replace($calc, "if (new_value && strcmp(old_value, new_value))")
+  Set-Content $form $f -NoNewline
+  Set-Content $js $src -NoNewline
+}
+
+# Redaction left the words it removed in the hidden copies PDFs keep of their text (ActualText, Alt and the like): of a tag
+# whose text went as a whole, of the tags above it, and of tags in the page's own content. They go too now, and so do
+# those of pictures and drawings. Also from MuPDF 1.29: letters with a negative advance were never removed.
+$filter = Join-Path $root "source\pdf\pdf-op-filter.c"
+if (-not (Get-Content $filter -Raw).Contains("pdf_hidden_copies")) {
+  # (git from the repository's folder: elsewhere it takes the paths in the patch from the top of whatever it finds.)
+  Push-Location (Split-Path $PSScriptRoot)
+  try { git -c core.autocrlf=false -c core.eol=lf apply --whitespace=nowarn --directory=native/mupdf native/patches/redact-hidden-copies.patch } finally { Pop-Location }
+  if ($LASTEXITCODE -ne 0 -or -not (Get-Content $filter -Raw).Contains("pdf_hidden_copies")) { throw "MuPDF changed: native/patches/redact-hidden-copies.patch needs another look" }
 }
 
 $env:CL = "/MP /DTOFU_CJK"

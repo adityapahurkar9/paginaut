@@ -143,7 +143,8 @@ extern "C" {
     pub fn fo_pdf_attachment_add(c: *mut fo_ctx, d: *mut fo_doc, name: *const c_char, mime: *const c_char, data: *const u8, len: usize, modified: i64) -> c_int;
     pub fn fo_pdf_attachment_remove(c: *mut fo_ctx, d: *mut fo_doc, idx: c_int) -> c_int;
     pub fn fo_pdf_redaction_pages_json(c: *mut fo_ctx, d: *mut fo_doc) -> *mut c_char;
-    pub fn fo_pdf_redact_apply(c: *mut fo_ctx, p: *mut fo_page, cover: c_int, rgb: *const c_float, label: *const c_char, left: *mut c_int) -> c_int;
+    pub fn fo_pdf_redact_apply(c: *mut fo_ctx, p: *mut fo_page, cover: c_int, rgb: *const c_float, label: *const c_char, left: *mut c_int, removed: *mut *mut c_char) -> c_int;
+    pub fn fo_pdf_elsewhere_json(c: *mut fo_ctx, d: *mut fo_doc) -> *mut c_char;
     pub fn fo_pdf_sanitize(c: *mut fo_ctx, d: *mut fo_doc, what: c_int) -> *mut c_char;
     pub fn fo_pdfa_check(c: *mut fo_ctx, d: *mut fo_doc, part: c_int) -> *mut c_char;
     pub fn fo_pdfa_fonts(c: *mut fo_ctx, d: *mut fo_doc) -> *mut c_char;

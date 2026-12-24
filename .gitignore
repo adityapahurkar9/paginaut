@@ -9,7 +9,7 @@ testfiles/
 src-tauri/target/
 src-tauri/gen/schemas/
 
-# MuPDF 1.28.5 source and its built libraries (third-party; see native/build-mupdf.ps1)
+# MuPDF 1.28.7 source and its built libraries (third-party; see native/build-mupdf.ps1)
 native/mupdf/
 
 # OCR models built into the installer (Tesseract's; see native/get-tessdata.ps1)

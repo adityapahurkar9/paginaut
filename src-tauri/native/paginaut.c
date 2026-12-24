@@ -5551,7 +5551,72 @@ static int letters_in(fz_context *ctx, fz_page *p, const fz_rect *boxes, int n)
  * pixels, drawings), 1 only covers it. Either way the boxes are drawn in rgb, with `label`
  * in each mark if given. Runs inside the caller's undo step. Returns the number of marks;
  * *left gets the letters still under them (0 when removing worked; covering leaves them). */
-int fo_pdf_redact_apply(fo_ctx *c, fo_page *p, int cover, const float rgb[3], const char *label, int *left)
+/* The text the boxes will take out, a line for each stretch of it. The same letters as MuPDF's redaction takes
+ * (pdf_redact_text_filter): those that reach into a box by more than a tenth of their size. */
+static char *text_to_remove(fz_context *ctx, fz_page *p, const fz_rect *boxes, int n)
+{
+	fz_stext_page *t = NULL;
+	fz_buffer *buf = NULL;
+	char *s = NULL;
+	fz_var(t);
+	fz_var(buf);
+	fz_try(ctx)
+	{
+		fz_stext_block *stack[32];
+		int depth = 0;
+		fz_stext_block *b;
+		buf = fz_new_buffer(ctx, 256);
+		t = fz_new_stext_page_from_page(ctx, p, NULL);
+		b = t->first_block;
+		while (b || depth)
+		{
+			if (!b)
+			{
+				b = stack[--depth]->next;
+				continue;
+			}
+			if (b->type == FZ_STEXT_BLOCK_STRUCT && b->u.s.down && depth < 32)
+			{
+				stack[depth++] = b;
+				b = b->u.s.down->first_block;
+				continue;
+			}
+			if (b->type == FZ_STEXT_BLOCK_TEXT)
+				for (fz_stext_line *line = b->u.t.first_line; line; line = line->next)
+				{
+					int in = 0;
+					for (fz_stext_char *ch = line->first_char; ch; ch = ch->next)
+					{
+						fz_rect r = fz_rect_from_quad(ch->quad);
+						float w = (r.x1 - r.x0) / 10, h = (r.y1 - r.y0) / 10;
+						int goes = 0;
+						r.x0 += w, r.x1 -= w, r.y0 += h, r.y1 -= h;
+						for (int i = 0; i < n && !goes; i++)
+							goes = fz_is_valid_rect(fz_intersect_rect(r, boxes[i]));
+						if (goes && ch->c >= 32)
+							fz_append_rune(ctx, buf, ch->c);
+						else if (in && !goes)
+							fz_append_byte(ctx, buf, '\n');
+						in = goes;
+					}
+					if (in)
+						fz_append_byte(ctx, buf, '\n');
+				}
+			b = b->next;
+		}
+		s = buffer_to_string(ctx, buf);
+	}
+	fz_always(ctx)
+	{
+		fz_drop_stext_page(ctx, t);
+		fz_drop_buffer(ctx, buf);
+	}
+	fz_catch(ctx)
+		fz_rethrow(ctx);
+	return s;
+}
+
+int fo_pdf_redact_apply(fo_ctx *c, fo_page *p, int cover, const float rgb[3], const char *label, int *left, char **removed)
 {
 	pdf_page *page = pdf_page_from_fz_page(CTX, (fz_page *)p);
 	fz_rect *boxes = NULL, *marks = NULL;
@@ -5563,6 +5628,7 @@ int fo_pdf_redact_apply(fo_ctx *c, fo_page *p, int cover, const float rgb[3], co
 	pdf_obj *saved = NULL;
 	int nb = 0, nm = 0;
 	*left = 0;
+	*removed = NULL;
 	if (!page)
 	{
 		snprintf(c->err, sizeof c->err, "not a PDF page");
@@ -5617,6 +5683,7 @@ int fo_pdf_redact_apply(fo_ctx *c, fo_page *p, int cover, const float rgb[3], co
 		else if (nm)
 		{
 			pdf_redact_options opts = { 0, PDF_REDACT_IMAGE_PIXELS, PDF_REDACT_LINE_ART_REMOVE_IF_COVERED, PDF_REDACT_TEXT_REMOVE };
+			*removed = text_to_remove(CTX, (fz_page *)p, boxes, nb);
 			saved = stamps_aside(CTX, page);
 			pdf_redact_page(CTX, page->doc, page, &opts);
 			stamps_back(CTX, page, saved);
@@ -5685,6 +5752,8 @@ int fo_pdf_redact_apply(fo_ctx *c, fo_page *p, int cover, const float rgb[3], co
 	fz_catch(CTX)
 	{
 		FAIL();
+		fo_free(c, *removed);
+		*removed = NULL;
 		return -1;
 	}
 	return nm;
@@ -5758,6 +5827,333 @@ static int drop_outline_scripts(fz_context *ctx, pdf_obj *item, int depth)
 		n += drop_outline_scripts(ctx, pdf_dict_get(ctx, item, PDF_NAME(First)), depth + 1);
 	}
 	return n;
+}
+
+/* ---- Text beside what the pages show (fo_pdf_elsewhere_json): every string reachable in the document, told apart by
+ * where it is; and the hidden copies written into the pages' content. */
+
+enum { EL_TAG, EL_BOOKMARK, EL_DETAILS, EL_COMMENT, EL_FIELD, EL_LINK, EL_FILE, EL_SCRIPT, EL_OTHER };
+static const char *el_names[] = { "tag", "bookmark", "details", "comment", "field", "link", "file", "script", "other" };
+
+typedef struct
+{
+	pdf_obj *obj;
+	int kind, page;
+} el_item;
+
+typedef struct
+{
+	fz_buffer *out;
+	int first;
+	unsigned char *seen;
+	int nseen;
+	/* Still to be looked into (kept): a list, not recursion, as bookmarks and tags can be chained by the million. */
+	el_item *todo;
+	int n, cap;
+} el_state;
+
+static void el_text(fz_context *ctx, el_state *e, int kind, int page, const char *text)
+{
+	const char *s = text;
+	while (*s && (unsigned char)*s <= ' ')
+		s++;
+	if (!*s)
+		return;
+	fz_append_printf(ctx, e->out, "%s{\"k\":\"%s\",\"p\":%d,\"t\":", e->first ? "" : ",", el_names[kind], page);
+	json_str(ctx, e->out, text);
+	fz_append_byte(ctx, e->out, '}');
+	e->first = 0;
+}
+
+static void el_string(fz_context *ctx, el_state *e, int kind, int page, pdf_obj *str)
+{
+	char *t;
+	/* (Longer ones hold data, not words.) */
+	if (pdf_to_str_len(ctx, str) == 0 || pdf_to_str_len(ctx, str) > 4 << 20)
+		return;
+	t = pdf_new_utf8_from_pdf_string_obj(ctx, str);
+	fz_try(ctx)
+		el_text(ctx, e, kind, page, t);
+	fz_always(ctx)
+		fz_free(ctx, t);
+	fz_catch(ctx)
+		fz_rethrow(ctx);
+}
+
+/* A stream that is text: a script, XMP metadata, a comment's rich text. */
+static void el_stream(fz_context *ctx, el_state *e, int kind, int page, pdf_obj *stm)
+{
+	char *t = NULL;
+	fz_var(t);
+	fz_try(ctx)
+	{
+		t = pdf_new_utf8_from_pdf_stream_obj(ctx, stm);
+		el_text(ctx, e, kind, page, t);
+	}
+	fz_always(ctx)
+		fz_free(ctx, t);
+	fz_catch(ctx)
+	{
+		/* One that can't be read has nothing to say. */
+		fz_rethrow_if(ctx, FZ_ERROR_SYSTEM);
+		fz_report_error(ctx);
+	}
+}
+
+static void el_push(fz_context *ctx, el_state *e, pdf_obj *obj, int kind, int page)
+{
+	if (!pdf_is_dict(ctx, obj) && !pdf_is_array(ctx, obj))
+		return;
+	if (pdf_is_indirect(ctx, obj))
+	{
+		int num = pdf_to_num(ctx, obj);
+		if (num <= 0 || num >= e->nseen || e->seen[num])
+			return;
+		e->seen[num] = 1;
+	}
+	if (e->n == e->cap)
+	{
+		int cap = e->cap ? e->cap * 2 : 256;
+		e->todo = fz_realloc_array(ctx, e->todo, cap, el_item);
+		e->cap = cap;
+	}
+	e->todo[e->n].obj = pdf_keep_obj(ctx, obj);
+	e->todo[e->n].kind = kind;
+	e->todo[e->n].page = page;
+	e->n++;
+}
+
+/* What a dictionary holds, by what it is; else as what it hangs from. */
+static int el_kind(fz_context *ctx, pdf_obj *d, int kind)
+{
+	pdf_obj *type = pdf_dict_get(ctx, d, PDF_NAME(Type)), *sub = pdf_dict_get(ctx, d, PDF_NAME(Subtype));
+	if (pdf_name_eq(ctx, sub, PDF_NAME(Widget)) || (kind == EL_COMMENT && pdf_dict_get(ctx, d, PDF_NAME(FT))))
+		return EL_FIELD;
+	if (kind == EL_COMMENT && pdf_name_eq(ctx, sub, PDF_NAME(Link)))
+		return EL_LINK;
+	if (pdf_name_eq(ctx, type, PDF_NAME(Filespec)) || pdf_dict_get(ctx, d, PDF_NAME(EF)))
+		return EL_FILE;
+	if (pdf_dict_get(ctx, d, PDF_NAME(JS)))
+		return EL_SCRIPT;
+	if (pdf_dict_get(ctx, d, PDF_NAME(URI)))
+		return EL_LINK;
+	return kind;
+}
+
+static void el_look(fz_context *ctx, el_state *e, pdf_obj *obj, int kind, int page)
+{
+	if (pdf_is_array(ctx, obj))
+	{
+		for (int i = 0, n = pdf_array_len(ctx, obj); i < n; i++)
+		{
+			pdf_obj *v = pdf_array_get(ctx, obj, i);
+			if (pdf_is_string(ctx, v))
+				el_string(ctx, e, kind, page, v);
+			else
+				el_push(ctx, e, v, kind, page);
+		}
+		return;
+	}
+	kind = el_kind(ctx, obj, kind);
+	{
+		pdf_obj *type = pdf_dict_get(ctx, obj, PDF_NAME(Type));
+		int signature = pdf_dict_get(ctx, obj, PDF_NAME(ByteRange)) != NULL;
+		/* Fonts have names and codes, not words; a page is looked into by itself. */
+		if (pdf_name_eq(ctx, type, PDF_NAME(Font)) || pdf_name_eq(ctx, type, PDF_NAME(Page)))
+			return;
+		for (int i = 0, n = pdf_dict_len(ctx, obj); i < n; i++)
+		{
+			const char *key = pdf_to_name(ctx, pdf_dict_get_key(ctx, obj, i));
+			pdf_obj *v = pdf_dict_get_val(ctx, obj, i);
+			int k = kind;
+			if (!strcmp(key, "Metadata") || !strcmp(key, "PieceInfo"))
+				k = EL_DETAILS;
+			if (!strcmp(key, "AA") || !strcmp(key, "JS"))
+				k = EL_SCRIPT;
+			if (pdf_is_string(ctx, v))
+			{
+				/* A signature's own bytes; and checksums. */
+				if ((signature && (!strcmp(key, "Contents") || !strcmp(key, "Cert"))) || !strcmp(key, "CheckSum") || !strcmp(key, "ID"))
+					continue;
+				el_string(ctx, e, k, page, v);
+			}
+			else if (pdf_is_stream(ctx, v))
+			{
+				int num = pdf_to_num(ctx, v);
+				if ((!strcmp(key, "Metadata") || !strcmp(key, "JS") || !strcmp(key, "RC") || !strcmp(key, "RV") || !strcmp(key, "V")) &&
+					num > 0 && num < e->nseen && !e->seen[num])
+					el_stream(ctx, e, k, page, v);
+				el_push(ctx, e, v, k, page);
+			}
+			else
+				el_push(ctx, e, v, k, page);
+		}
+	}
+}
+
+/* Everything that hangs from obj and wasn't looked into yet. */
+static void el_walk(fz_context *ctx, el_state *e, pdf_obj *obj, int kind, int page)
+{
+	int from = e->n;
+	el_push(ctx, e, obj, kind, page);
+	while (e->n > from)
+	{
+		el_item it = e->todo[--e->n];
+		fz_try(ctx)
+			el_look(ctx, e, it.obj, it.kind, it.page);
+		fz_always(ctx)
+			pdf_drop_obj(ctx, it.obj);
+		fz_catch(ctx)
+			fz_rethrow(ctx);
+	}
+}
+
+typedef struct
+{
+	pdf_processor super;
+	pdf_document *doc;
+	el_state *e;
+	int page, depth;
+} el_proc;
+
+static void el_props(fz_context *ctx, el_proc *p, pdf_obj *props)
+{
+	static const char *keys[] = { "ActualText", "Alt", "E", "T", "Contents" };
+	for (int i = 0; i < (int)nelem(keys); i++)
+	{
+		pdf_obj *v = pdf_dict_gets(ctx, props, keys[i]);
+		if (pdf_is_string(ctx, v))
+			el_string(ctx, p->e, EL_TAG, p->page, v);
+	}
+}
+
+static void el_op_BDC(fz_context *ctx, pdf_processor *proc, const char *tag, pdf_obj *raw, pdf_obj *cooked)
+{
+	(void)tag;
+	(void)raw;
+	el_props(ctx, (el_proc *)proc, cooked);
+}
+
+static void el_op_Do_form(fz_context *ctx, pdf_processor *proc, const char *name, pdf_obj *form)
+{
+	el_proc *p = (el_proc *)proc;
+	int num = pdf_to_num(ctx, form);
+	(void)name;
+	/* Each form once. (Marked 2, apart from the walk's 1.) */
+	if (p->depth >= 32 || (num > 0 && num < p->e->nseen && (p->e->seen[num] & 2)))
+		return;
+	if (num > 0 && num < p->e->nseen)
+		p->e->seen[num] |= 2;
+	p->depth++;
+	pdf_process_contents(ctx, proc, p->doc, pdf_xobject_resources(ctx, form), form, NULL, NULL);
+	p->depth--;
+}
+
+static void el_page_content(fz_context *ctx, el_state *e, pdf_document *doc, pdf_obj *po, int page)
+{
+	el_proc *p = pdf_new_processor(ctx, sizeof *p);
+	p->super.usage = "View";
+	p->super.op_BDC = el_op_BDC;
+	p->super.op_DP = el_op_BDC;
+	p->super.op_Do_form = el_op_Do_form;
+	p->doc = doc;
+	p->e = e;
+	p->page = page;
+	fz_try(ctx)
+	{
+		pdf_process_contents(ctx, &p->super, doc, pdf_dict_get_inheritable(ctx, po, PDF_NAME(Resources)), pdf_dict_get(ctx, po, PDF_NAME(Contents)), NULL, NULL);
+		pdf_close_processor(ctx, &p->super);
+	}
+	fz_always(ctx)
+		pdf_drop_processor(ctx, &p->super);
+	fz_catch(ctx)
+	{
+		fz_rethrow_if(ctx, FZ_ERROR_SYSTEM);
+		fz_report_error(ctx);
+	}
+}
+
+char *fo_pdf_elsewhere_json(fo_ctx *c, fo_doc *d)
+{
+	pdf_document *pdf = pdf_specifics(CTX, (fz_document *)d);
+	el_state e = { 0 };
+	char *s = NULL;
+	if (!pdf)
+	{
+		snprintf(c->err, sizeof c->err, "not a PDF");
+		return NULL;
+	}
+	e.first = 1;
+	fz_var(s);
+	fz_try(CTX)
+	{
+		pdf_obj *root = pdf_dict_get(CTX, pdf_trailer(CTX, pdf), PDF_NAME(Root));
+		pdf_obj *names = pdf_dict_get(CTX, root, PDF_NAME(Names));
+		int pages = pdf_count_pages(CTX, pdf);
+		e.out = fz_new_buffer(CTX, 4096);
+		e.nseen = pdf_xref_len(CTX, pdf);
+		e.seen = fz_malloc(CTX, e.nseen);
+		memset(e.seen, 0, e.nseen);
+		fz_append_byte(CTX, e.out, '[');
+		el_walk(CTX, &e, pdf_dict_get(CTX, pdf_trailer(CTX, pdf), PDF_NAME(Info)), EL_DETAILS, -1);
+		/* Pages first, so a comment or a field is known by its page. */
+		for (int i = 0; i < pages; i++)
+		{
+			pdf_obj *po = pdf_lookup_page_obj(CTX, pdf, i);
+			el_walk(CTX, &e, pdf_dict_get(CTX, po, PDF_NAME(Annots)), EL_COMMENT, i);
+			for (int k = 0, n = pdf_dict_len(CTX, po); k < n; k++)
+			{
+				const char *key = pdf_to_name(CTX, pdf_dict_get_key(CTX, po, k));
+				pdf_obj *v = pdf_dict_get_val(CTX, po, k);
+				int kind = !strcmp(key, "Metadata") || !strcmp(key, "PieceInfo") ? EL_DETAILS : !strcmp(key, "AA") ? EL_SCRIPT : !strcmp(key, "AF") ? EL_FILE : EL_OTHER;
+				if (!strcmp(key, "Parent") || !strcmp(key, "Contents") || !strcmp(key, "Annots") || !strcmp(key, "ID"))
+					continue;
+				if (!strcmp(key, "Metadata") && pdf_is_stream(CTX, v))
+					el_stream(CTX, &e, kind, i, v);
+				else if (pdf_is_string(CTX, v))
+					el_string(CTX, &e, kind, i, v);
+				/* (What the content's tags say comes from the content.) */
+				else if (strcmp(key, "Resources"))
+					el_walk(CTX, &e, v, kind, i);
+			}
+			el_page_content(CTX, &e, pdf, po, i);
+		}
+		el_walk(CTX, &e, pdf_dict_get(CTX, root, PDF_NAME(Outlines)), EL_BOOKMARK, -1);
+		el_walk(CTX, &e, pdf_dict_get(CTX, root, PDF_NAME(StructTreeRoot)), EL_TAG, -1);
+		el_walk(CTX, &e, pdf_dict_get(CTX, root, PDF_NAME(AcroForm)), EL_FIELD, -1);
+		el_walk(CTX, &e, pdf_dict_get(CTX, names, PDF_NAME(EmbeddedFiles)), EL_FILE, -1);
+		el_walk(CTX, &e, pdf_dict_get(CTX, root, PDF_NAME(AF)), EL_FILE, -1);
+		el_walk(CTX, &e, pdf_dict_get(CTX, names, PDF_NAME(JavaScript)), EL_SCRIPT, -1);
+		/* The rest of the catalog; page trees aside. */
+		for (int k = 0, n = pdf_dict_len(CTX, root); k < n; k++)
+		{
+			pdf_obj *key = pdf_dict_get_key(CTX, root, k), *v = pdf_dict_get_val(CTX, root, k);
+			if (pdf_name_eq(CTX, key, PDF_NAME(Pages)))
+				continue;
+			if (pdf_name_eq(CTX, key, PDF_NAME(Metadata)) && pdf_is_stream(CTX, v))
+				el_stream(CTX, &e, EL_DETAILS, -1, v);
+			else if (pdf_is_string(CTX, v))
+				el_string(CTX, &e, EL_OTHER, -1, v);
+			else
+				el_walk(CTX, &e, v, pdf_name_eq(CTX, key, PDF_NAME(PieceInfo)) ? EL_DETAILS : EL_OTHER, -1);
+		}
+		fz_append_byte(CTX, e.out, ']');
+		s = buffer_to_string(CTX, e.out);
+	}
+	fz_always(CTX)
+	{
+		while (e.n > 0)
+			pdf_drop_obj(CTX, e.todo[--e.n].obj);
+		fz_free(CTX, e.todo);
+		fz_free(CTX, e.seen);
+		fz_drop_buffer(CTX, e.out);
+	}
+	fz_catch(CTX)
+	{
+		FAIL();
+		return NULL;
+	}
+	return s;
 }
 
 /* Takes out of the document, inside the caller's undo step: what & 1 its information and XMP
@@ -5874,6 +6270,8 @@ char *fo_pdf_sanitize(fo_ctx *c, fo_doc *d, int what)
 					pdf_obj *saved;
 					sopts.opaque = &count;
 					sopts.text_filter = drop_invisible_text;
+					/* What the tags say of it, too. (The filter runs twice then.) */
+					fopts.drop_hidden_copies = 1;
 					fopts.recurse = 0;
 					fopts.instance_forms = 1;
 					fopts.filters = filters;
@@ -5889,7 +6287,7 @@ char *fo_pdf_sanitize(fo_ctx *c, fo_doc *d, int what)
 						fz_rethrow(CTX);
 					/* Recognised text is hidden text: it went with the rest, so the page has no layer left. */
 					pdf_dict_dels(CTX, page->obj, "PaginautOCRMerged");
-					hidden += count;
+					hidden += count / 2;
 				}
 			}
 			fz_always(CTX)

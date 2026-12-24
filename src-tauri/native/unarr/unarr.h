@@ -45,10 +45,10 @@ typedef int64_t time64_t;
 /* Semantic versioning constants */
 #define UNARR_VERSION_MAJOR 1
 #define UNARR_VERSION_MINOR 2
-#define UNARR_VERSION_PATCH 0
+#define UNARR_VERSION_PATCH 1
 
 /* Version string */
-#define UNARR_VERSION "1.2.0"
+#define UNARR_VERSION "1.2.1"
 
 /* Packed version macro: Major.Minor.Patch -> 0xMMmmPP *
  *
@@ -58,7 +58,7 @@ typedef int64_t time64_t;
     }
 */
 #define UNARR_API_VERSION_CHECK(major, minor, patch) \
-    (((uint32_t)(major) << 16) | ((uint32_t)(minor) << 8) | ((uint32_t)(patch)))
+    ((major << 16) | (minor << 8) | patch)
 
 /* Packed hexadecimal API version */
 #define UNARR_API_VERSION UNARR_API_VERSION_CHECK(UNARR_VERSION_MAJOR, \

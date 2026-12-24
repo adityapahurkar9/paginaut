@@ -441,7 +441,8 @@ class EditLayer implements PageLayer {
     Object.assign(box.style, {
       left: `${p.r[0] - 2}px`,
       top: `${p.r[1] - 2}px`,
-      width: `${p.r[2] - p.r[0] + p.s * 0.3 + 4}px`,
+      // (A line with room beside it grows along it before it wraps, as the page will have it.)
+      ...(p.room ? { width: "max-content", minWidth: `${p.r[2] - p.r[0] + p.s * 0.3 + 4}px`, maxWidth: `${p.room + 4}px` } : { width: `${p.r[2] - p.r[0] + p.s * 0.3 + 4}px` }),
       minHeight: `${p.r[3] - p.r[1] + 4}px`,
       fontSize: `${p.s}px`,
       lineHeight: `${Math.max(p.s * 0.8, p.lead)}px`,

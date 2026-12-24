@@ -994,8 +994,15 @@ fn starts_item(t: &str) -> bool {
 }
 
 fn assemble(mut pages: Vec<Page>, picture: &mut dyn FnMut(&str) -> Option<usize>) -> Vec<Block> {
-    // Running heads and page numbers: at a page's top or bottom, on many pages.
+    // The body text's size: the one most characters are set in.
+    let mut chars: HashMap<u32, usize> = HashMap::new();
+    for l in pages.iter().flat_map(|p| &p.lines) {
+        *chars.entry(l.size.to_bits()).or_default() += l.text.chars().count();
+    }
+    let body = chars.into_iter().max_by_key(|(_, n)| *n).map_or(0.0, |(s, _)| f32::from_bits(s));
+    // Running heads and page numbers: at a page's top or bottom, on many pages. `exact`: with the numbers told apart.
     let mut edge: HashMap<String, usize> = HashMap::new();
+    let mut exact: HashMap<String, usize> = HashMap::new();
     for p in &pages {
         let n = p.lines.len();
         for (i, l) in p.lines.iter().enumerate() {
@@ -1003,11 +1010,16 @@ fn assemble(mut pages: Vec<Page>, picture: &mut dyn FnMut(&str) -> Option<usize>
                 let k = running_key(&l.text);
                 if !k.is_empty() {
                     *edge.entry(k).or_default() += 1;
+                    *exact.entry(l.text.trim().to_lowercase()).or_default() += 1;
                 }
             }
         }
     }
     let least = 3.max(pages.len() / 20);
+    // "Chapter 1", "Chapter 2" ... in large type are titles that differ, not one head over many pages.
+    let running = |l: &Line| {
+        edge.get(&running_key(&l.text)).is_some_and(|&c| c >= least) && (l.size < 1.3 * body || exact.get(&l.text.trim().to_lowercase()).is_some_and(|&c| c >= least))
+    };
     // A capital numeral alone at the top is a chapter's, unless the pages around it are numbered on from it.
     let capital = |i: usize, l: &Line| i < 2 && super::roman_heading(l.text.trim());
     let tops: Vec<(usize, String)> =
@@ -1019,16 +1031,10 @@ fn assemble(mut pages: Vec<Page>, picture: &mut dyn FnMut(&str) -> Option<usize>
         p.lines = lines
             .into_iter()
             .enumerate()
-            .filter(|(i, l)| !((*i < 2 || i + 2 >= n) && ((is_folio(&l.text) && (numbered.contains(&at) || !capital(*i, l))) || edge.get(&running_key(&l.text)).is_some_and(|&c| c >= least))))
+            .filter(|(i, l)| !((*i < 2 || i + 2 >= n) && ((is_folio(&l.text) && (numbered.contains(&at) || !capital(*i, l))) || running(l))))
             .map(|(_, l)| l)
             .collect();
     }
-    // The body text's size: the one most characters are set in.
-    let mut chars: HashMap<u32, usize> = HashMap::new();
-    for l in pages.iter().flat_map(|p| &p.lines) {
-        *chars.entry(l.size.to_bits()).or_default() += l.text.chars().count();
-    }
-    let body = chars.into_iter().max_by_key(|(_, n)| *n).map_or(0.0, |(s, _)| f32::from_bits(s));
 
     let mut out = Vec::new();
     let mut open: Option<(bool, String)> = None; // (heading, text)
@@ -1126,6 +1132,22 @@ mod tests {
     fn spacers_and_entities() {
         assert_eq!(clean(r#"to the <span class="_ _1d"/>ru<span class="_ _1d"/>le &amp; beneﬁ <span class="_ _2"> </span>t"#), "to the rule & benefit");
         assert_eq!(clean("4 <span class=\"_ _4\"> </span> <span class=\"_ _8\"/>• Business"), "4 • Business");
+    }
+
+    #[test]
+    fn large_titles_that_differ_are_kept() {
+        let book = |top: &dyn Fn(usize) -> String, size: f32| {
+            let line = |text: String, y: f32, size: f32| Line { text, x: 60.0, y, size };
+            let pages = (1..=6).map(|n| Page {
+                lines: vec![line(top(n), 760.0, size), line(format!("Some text of page {n} that goes on"), 700.0, 12.0), line("for a while, as body text does.".into(), 686.0, 12.0), line(format!("{n}"), 30.0, 9.0)],
+                pictures: vec![],
+            });
+            let all = assemble(pages.collect(), &mut |_| None);
+            all.into_iter().filter_map(|b| match b { Block::Heading(t) => Some(t), Block::Para(t) if !t.starts_with("Some text") => Some(t), _ => None }).collect::<Vec<_>>()
+        };
+        assert_eq!(book(&|n| format!("Chapter {n}"), 24.0), ["Chapter 1", "Chapter 2", "Chapter 3", "Chapter 4", "Chapter 5", "Chapter 6"]);
+        assert!(book(&|n| format!("Yearly report {n}"), 10.0).is_empty());
+        assert!(book(&|_| "Company name".into(), 24.0).is_empty());
     }
 
     #[test]

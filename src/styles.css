@@ -996,6 +996,9 @@ body.text-edit .pg { cursor: default; }
 .rd-warn { font-size: 12px; line-height: 1.35; color: #c42b1c; font-weight: 600; }
 @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) .rd-warn { color: #ff8a80; } }
 :root[data-theme="dark"] .rd-warn { color: #ff8a80; }
+.rd-left { border-left: 3px solid #c42b1c; padding-left: 9px; }
+.rd-place { display: flex; flex-direction: column; gap: 3px; font-size: 12.5px; overflow-wrap: anywhere; }
+.rd-pages .linkish { padding: 0 6px 0 0; }
 .rd-opt span { display: flex; flex-direction: column; font-weight: 600; font-size: 12.5px; }
 .rd-opt small { font-weight: 400; color: var(--tx3); font-size: 11.5px; line-height: 1.3; }
 .rd-opt { align-items: flex-start; }

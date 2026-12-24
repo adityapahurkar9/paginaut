@@ -7,28 +7,24 @@
 // a second one would hand its files to the first. The writes that fail or take long are made to, in the page.
 // The signed file and the scanned one come from dsc_test and select_test (cargo build --release --examples); without
 // them their parts are skipped.
-import { spawn, spawnSync, execSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { connect, mustNotRun, port, startApp, wait } from "./app-window.mjs";
 
 const root = path.resolve(import.meta.dirname, "..");
 const exe = path.resolve(process.argv[2] ?? path.join(root, "src-tauri/target/debug/paginaut.exe"));
-if (/paginaut\.exe/i.test(execSync("tasklist").toString())) {
-  console.error("Paginaut is running: close it first.");
-  process.exit(2);
-}
-const port = 9334;
+mustNotRun();
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "paginaut-app-"));
 const copy = (from, to) => {
   const p = path.join(tmp, to);
   fs.copyFileSync(path.join(root, "testfiles", from), p);
   return p;
 };
-const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const files = [copy("outline-links.pdf", "text.pdf"), copy("form.pdf", "form.pdf"), copy("text-1000.pdf", "long.pdf"), copy("outline-links.pdf", "move.pdf"), copy("outline-links.pdf", "turn.pdf"),
   copy("text-1000.pdf", "close.pdf"), copy("text-1000.pdf", "slow.pdf"),
-  ...["del.pdf", "saving.pdf", "find.pdf", "redact.pdf", "count.pdf", "boxes.pdf", "paras.pdf", "split.pdf"].map((n) => copy("outline-links.pdf", n)), copy("form.pdf", "fields.pdf"), copy("form.pdf", "typing.pdf"),
+  ...["del.pdf", "saving.pdf", "find.pdf", "redact.pdf", "count.pdf", "boxes.pdf", "paras.pdf", "split.pdf", "left.pdf"].map((n) => copy("outline-links.pdf", n)), copy("form.pdf", "fields.pdf"), copy("form.pdf", "typing.pdf"),
   copy("markdown/sample.md", "notes.md")];
 /** Files that an engine suite makes: the one called `name`, opened as `to`. */
 const made = (example, args, name, to) => {
@@ -43,21 +39,6 @@ const made = (example, args, name, to) => {
 made("dsc_test", [path.join(root, "testfiles/outline-links.pdf")], "dsc-signed-1.pdf", "signed.pdf");
 made("select_test", [path.join(root, "testfiles")], "flyer-read.pdf", "flyer.pdf");
 const file = (name) => fs.readFileSync(files.find((f) => f.endsWith(name)));
-// What Paginaut keeps outside its browser profile: moved aside, so that it starts as new, and put back at the end.
-const kept = [
-  [path.join(process.env.APPDATA, "app.paginaut.reader"), "storage.json"],
-  [path.join(process.env.LOCALAPPDATA, "app.paginaut.reader/logs"), "running"],
-  [path.join(process.env.LOCALAPPDATA, "app.paginaut.reader/logs"), "paginaut.log"],
-].map(([dir, name]) => ({ from: path.join(dir, name), to: path.join(tmp, `kept-${name}`) }));
-console.log(`(your settings are kept in ${tmp} meanwhile)`);
-for (const k of kept) if (fs.existsSync(k.from)) fs.copyFileSync(k.from, k.to), fs.rmSync(k.from);
-const putBack = () => {
-  for (const k of kept) fs.existsSync(k.to) ? fs.copyFileSync(k.to, k.from) : fs.rmSync(k.from, { force: true });
-};
-const app = spawn(exe, files, {
-  env: { ...process.env, WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port}`, WEBVIEW2_USER_DATA_FOLDER: path.join(tmp, "profile") },
-  stdio: "ignore",
-});
 
 let failures = 0;
 const check = (name, ok, got) => {
@@ -65,140 +46,10 @@ const check = (name, ok, got) => {
   if (!ok) failures++;
 };
 
-/** The app's window over the DevTools protocol. */
-async function connect(which = () => true) {
-  for (let i = 0; i < 120; i++) {
-    try {
-      const page = (await (await fetch(`http://127.0.0.1:${port}/json`)).json()).find((t) => t.type === "page" && !t.url.startsWith("edge://") && which(t));
-      if (page) {
-        const ws = new WebSocket(page.webSocketDebuggerUrl);
-        await new Promise((r, no) => (ws.addEventListener("open", r), ws.addEventListener("error", no)));
-        return ws;
-      }
-    } catch {}
-    await wait(250);
-  }
-  throw new Error("the app didn't start");
-}
-
-// Runs in the page: failing and slow writes, and ways to press things.
-const helpers = () => {
-  const real = window.fetch.bind(window);
-  const T = (window.T = { calls: [], fail: false, slow: 0, refuse: false });
-  const answer = (v, bad) => new Response(JSON.stringify(v), { headers: { "Tauri-Response": bad ? "error" : "ok", "content-type": "application/json" } });
-  window.fetch = async (u, o) => {
-    const s = String(u?.url ?? u);
-    if (!s.includes("ipc.localhost")) return real(u, o);
-    const c = decodeURIComponent(s.split("/").pop());
-    T.calls.push(c);
-    if (c === "edit_text" || c === "annot_edit") {
-      if (T.slow) await new Promise((r) => setTimeout(r, T.slow));
-      if (T.fail) return answer("test failure", true);
-    }
-    if (/^save_/.test(c) && T.gate) {
-      await T.gate;
-      const r = await real(u, o);
-      setTimeout(T.done, 700);
-      return r;
-    }
-    if (/^save_/.test(c) && T.slowSave) await new Promise((r) => setTimeout(r, T.slowSave));
-    if (c === "plugin:dialog|save") return answer(T.saveTo ?? null);
-    if (c === "signatures" && T.sigs) {
-      await new Promise((r) => setTimeout(r, T.sigs.slow ?? 0));
-      if (T.sigs.fail) return answer("test failure", true);
-      const list = await (await real(u, o)).json();
-      return answer([...list, ...(T.sigs.more ?? []).map((m) => ({ ...list[0], ...m }))]);
-    }
-    if (c === "widget_set" && T.refuse) return answer({ accepted: false, changed: false });
-    return real(u, o);
-  };
-  T.w = (ms) => new Promise((r) => setTimeout(r, ms));
-  T.shown = (sel) => [...document.querySelectorAll(sel)].filter((e) => e.getClientRects().length && e.closest("[hidden]") === null && e.checkVisibility());
-  T.tab = (n) => [...document.querySelectorAll(".tab[data-tab]")].find((t) => t.innerText.includes(n));
-  T.tabs = () => [...document.querySelectorAll(".tab[data-tab]")].map((t) => t.innerText.trim());
-  T.close = async (n) => (T.tab(n).querySelector("button,.x,[title^=Close]").click(), await T.w(900));
-  T.press = async (t) => {
-    const b = T.shown("button").find((b) => b.innerText.trim() === t);
-    b?.click();
-    await T.w(500);
-    return !!b;
-  };
-  T.asks = () => T.shown("button").map((b) => b.innerText.trim()).filter((t) => /^(Stay open|Close without it|Don.t save|Cancel)$/.test(t)).join();
-  T.toast = () => [...document.querySelectorAll(".toast")].map((t) => t.innerText).join(" | ");
-  T.save = async (ms = 1200) => {
-    T.calls.length = 0;
-    (document.activeElement ?? document.body).dispatchEvent(new KeyboardEvent("keydown", { key: "s", code: "KeyS", ctrlKey: true, bubbles: true, cancelable: true }));
-    await T.w(ms);
-    return T.calls.includes("save") || T.calls.some((c) => /^save/.test(c));
-  };
-  /** Saves, and keeps the file from being written until T.letGo(), which waits until the tab shows it. */
-  T.hold = async () => {
-    T.gate = new Promise((r) => (T.open = r));
-    T.written = new Promise((r) => (T.done = r));
-    await T.save(300);
-  };
-  T.letGo = async () => (T.open(), await Promise.race([T.written, T.w(8000)]), (T.gate = null), await T.w(500));
-  T.of = (n) => T.tab(n)?.querySelector(".dot") ? "unsaved" : "saved";
-  T.pages = () => T.shown(".pagebox")[0]?.innerText.trim();
-  T.boxes = (sel) => T.shown(sel).map((b) => b.value ?? b.innerText);
-  T.words = async (name) => {
-    const doc = await __TAURI_INTERNALS__.invoke("open_document", { path: T.paths.find((p) => p.endsWith(name)) }).catch((e) => String(e));
-    if (typeof doc === "string") return doc;
-    const paras = await __TAURI_INTERNALS__.invoke("paragraphs", { doc: doc.docId, page: 0 });
-    void __TAURI_INTERNALS__.invoke("close_document", { doc: doc.docId });
-    return paras.map((p) => p.t).join(" ¶ ");
-  };
-  T.at = (sel, i = 0) => {
-    const e = T.shown(sel).filter((e) => { const r = e.getBoundingClientRect(); return r.top > 130 && r.bottom < innerHeight - 40; })[i];
-    if (!e) return null;
-    const r = e.getBoundingClientRect();
-    return [Math.round(r.x + Math.min(30, r.width / 2)), Math.round(r.y + r.height / 2)];
-  };
-  return "ready";
-};
-
+let app;
 try {
-  const ws = await connect();
-  let seq = 0;
-  const pending = new Map();
-  ws.addEventListener("message", (m) => {
-    const msg = JSON.parse(m.data);
-    pending.get(msg.id)?.(msg);
-    pending.delete(msg.id);
-  });
-  // The app gone (closed by someone, or crashed): said, instead of waiting for answers for ever.
-  let gone = null;
-  app.on("exit", (code, signal) => (gone ??= `the app ended by itself (${signal ?? `0x${(code >>> 0).toString(16)}`})`));
-  ws.addEventListener("close", () => setTimeout(() => {
-    gone ??= "the app's window closed";
-    for (const r of pending.values()) r({ gone });
-    pending.clear();
-  }, 500));
-  const send = async (method, params = {}) => {
-    const r = gone ? { gone } : await new Promise((r) => (pending.set(++seq, r), ws.send(JSON.stringify({ id: seq, method, params }))));
-    if (r.gone) throw new Error(r.gone);
-    return r;
-  };
-  const ev = async (body) => {
-    const r = await send("Runtime.evaluate", { expression: `(async()=>{${body}})()`, awaitPromise: true, returnByValue: true });
-    if (r.result?.exceptionDetails) throw new Error(r.result.exceptionDetails.exception?.description ?? "error in the page");
-    return r.result?.result?.value;
-  };
-  const mouse = (type, [x, y], buttons = 1) => send("Input.dispatchMouseEvent", { type, x, y, button: "left", buttons, clickCount: 1 });
-  const click = async (at) => {
-    await mouse("mouseMoved", at, 0);
-    await mouse("mousePressed", at);
-    await mouse("mouseReleased", at, 0);
-    await wait(600);
-  };
-  const go = async (name) => {
-    await click(await ev(`T.tab('${name}').scrollIntoView({ inline: 'center' }); await T.w(200); const r = T.tab('${name}').getBoundingClientRect(); return [Math.round(r.x + 40), Math.round(r.y + r.height / 2)]`));
-    const now = await ev("return document.querySelector('.tab.active,.tab[aria-selected=true],.tab.on')?.innerText.trim() ?? '?'");
-    if (process.env.SHOT && !now.includes(name)) fs.writeFileSync(process.env.SHOT, Buffer.from((await send("Page.captureScreenshot", { format: "png" })).result.data, "base64"));
-    if (now !== "?" && !now.includes(name)) throw new Error(`${name} isn't the tab shown (${now})`);
-    await wait(300);
-  };
-  const type = async (text) => (await send("Input.insertText", { text }), await wait(150));
+  app = await startApp(exe, files, tmp);
+  const { ws, send, ev, click, go, type, drag, command, gone } = app;
   /** One part of the test: what goes wrong in it doesn't stop the others. */
   const only = process.env.ONLY?.split(",");
   const part = async (name, run) => {
@@ -211,28 +62,10 @@ try {
       check(name, false, String(e));
     }
     clearTimeout(timer);
-    if (!gone) await ev("T.fail = T.refuse = false; T.slow = T.slowSave = 0; T.saveTo = T.sigs = null; if (T.gate) await T.letGo(); if (T.asks()) await T.press('Cancel') || await T.press('Stay open')");
+    if (!gone()) await ev("T.fail = T.refuse = false; T.slow = T.slowSave = 0; T.saveTo = T.sigs = null; if (T.gate) await T.letGo(); if (T.asks()) await T.press('Cancel') || await T.press('Stay open')");
   };
-  const drag = async (a, b) => {
-    await mouse("mouseMoved", a, 0);
-    await mouse("mousePressed", a);
-    for (let i = 1; i <= 5; i++) await mouse("mouseMoved", [a[0] + ((b[0] - a[0]) * i) / 5, a[1] + ((b[1] - a[1]) * i) / 5]);
-    await mouse("mouseReleased", b, 0);
-    await wait(700);
-  };
-  for (let i = 0; i < 60 && !(await ev(`return document.querySelectorAll('.tab[data-tab]').length === ${files.length}`)); i++) await wait(250);
-  await wait(1500);
-  await ev(`(${helpers})(); T.paths = ${JSON.stringify(files)}`);
-
   /** Opens Tools › Edit text in the tab shown. */
   const editText = () => ev("await T.press('Tools'); await T.press('Edit'); await T.w(900); return T.shown('.te-para').length");
-  /** Runs a command from the palette. */
-  const command = async (name) => {
-    await ev("document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', code: 'KeyK', ctrlKey: true, bubbles: true, cancelable: true })); await T.w(300)");
-    await type(name);
-    await send("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
-    await wait(400);
-  };
   /** Puts up the text box tool and draws a box in the page shown. */
   const textBox = async (at) => {
     await ev("await T.press('Comment'); await T.press('Text')");
@@ -606,6 +439,30 @@ try {
     check("Redact closes", !(await ev(`return !!${box}`)), "");
   });
 
+  // What's removed is looked for in the rest of the file: the bookmark of the same name is told, with the page it's on.
+  await part("left over", async () => {
+    await go("left.pdf");
+    await command("Redact: remove or cover");
+    const box = "T.shown('input').find((i) => /Word or phrase/.test(i.placeholder))";
+    await ev(`${box}.focus()`);
+    await type("Appendix");
+    await ev("await T.press('Find'); await T.w(1200); T.shown('button').find((b) => /^Mark all/.test(b.innerText.trim()))?.click(); await T.w(1200)");
+    const remove = async () => {
+      await ev("T.shown('.redact-foot .btn.pri')[0].click(); await T.w(500); [...T.shown('button')].filter((b) => b.innerText.trim() === 'Remove').at(-1).click()");
+      for (let i = 0; i < 40 && (await ev("return T.shown('.redact-foot .spin').length > 0 || !/Removed what/.test(T.toast())")); i++) await wait(200);
+      return ev("return [T.toast(), T.shown('.rd-left')[0]?.innerText ?? '']");
+    };
+    const [said, list] = await remove();
+    check("a bookmark that still has the removed word is told", /still in 1 bookmark/.test(said) && /“[^”]*Appendix”/.test(list), [said, list]);
+    // A word marked on one page only: the other pages are listed, and go to them.
+    await ev(`const b = ${box}; b.focus(); b.select()`);
+    await type("Page 1.");
+    await ev("await T.press('Dismiss'); await T.press('Find'); await T.w(1200); T.shown('button').find((b) => /^Mark all/.test(b.innerText.trim()))?.click(); await T.w(1200)");
+    const [clean, none] = await remove();
+    check("words that are nowhere else: said so, and nothing listed", /weren't found elsewhere/.test(clean) && none === "", [clean, none]);
+    await ev("await T.press('Tools'); await T.press('Redact')");
+  });
+
   // Edit text on a signed file asks first.
   await part("signed", async () => {
     if (!files.some((f) => f.endsWith("signed.pdf"))) return console.log("SKIP signed: no dsc_test");
@@ -687,12 +544,7 @@ try {
   console.error(e);
   failures++;
 } finally {
-  // Its own process and the ones it started, nothing else.
-  try {
-    execSync(`taskkill /PID ${app.pid} /T /F`, { stdio: "ignore" });
-  } catch {}
-  await wait(800);
-  putBack();
+  await app?.stop();
   if (process.env.KEEP) for (const f of files) fs.copyFileSync(f, path.join(process.env.KEEP, path.basename(f)));
   try {
     fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5 });

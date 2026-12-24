@@ -933,6 +933,48 @@ themselves (docs/PLAY-DATA-SAFETY.md stays "no data collected").
 - [ ] More detail in the log when turned on in Settings
 - [ ] On Linux, tried in the running app (WebKitGTK): the pane, the crash offer, the issue form filled in
 
+## After 0.9.20: security updates of the libraries (2026-12-23, not released yet)
+- [x] MuPDF 1.28.5 → 1.28.7 (the seven patches in native/build-mupdf.ps1 still apply). Redact left the removed text in a
+      tagged PDF's structure (its ActualText), so it could still be read in the saved file: gone with 1.28.7 where part
+      of a tag's text is redacted (examples/redact_test.rs checks it), not in the cases below
+- [x] Redact left the removed text readable in the saved file in more places (0.9.20 too): in ActualText or Alt of a tag
+      whose whole text is redacted, of a tag above it, and in the page's own content (/Span <</ActualText(...)>> BDC).
+      native/patches/redact-hidden-copies.patch (put on by native/build-mupdf.ps1) takes those copies out of every tag
+      that loses something, through forms, pictures and drawings; 21 cases in examples/redact_test.rs, 15 of which leak
+      without it
+- [x] After Redact, the removed words are looked for in the rest of the file (engine/leftovers.rs): other pages, tags,
+      bookmarks, title and details, comments, form fields, links, attached files' names, scripts. The Redact pane lists
+      where they still are ("Still in the file"); nothing there is changed. Not read: pictures and what's inside attached files
+- [x] Every function tried in the real window, one by one, on files made for it: tools/functions-test.mjs (tools/app-window.mjs
+      starts the app for it and for app-test.mjs, with the user's settings set aside). It found, all fixed:
+      titles in large type that differ only by their number ("Chapter 1", "Chapter 2") at the top of pages were taken for a
+      running header and left out (bookmarks from headings, Read and Book modes, Markdown and our own Word export, Compare,
+      e-books repaired as EPUB); Edit text wrapped a title made longer onto the text below it, with room beside it; "Switch
+      tab…" chosen with Enter went straight to another tab
+- [ ] Not tried by a test: printing on a real printer (the test prints to Microsoft Print to PDF), downloads (languages, voices,
+      LibreOffice, updates), setting the default app, a DSC token, dragging tabs between windows
+- [x] unarr 1.2.1 (RAR 4: a heap overflow and a read out of bounds) and libarchive 3.8.12 (RAR 5: bounds and overflow
+      fixes; archive_crc32.h became archive_crc32.c, added to src-tauri/build.rs). libarchive's own RAR samples unpacked
+      through native/cbr.c under AddressSanitizer: nothing found, contents as 7-Zip's
+- [x] Rust crates within compatible versions: cargo audit from 9 vulnerabilities to none (the 6 warnings left are inside
+      Tauri's own dependencies, or old: chrono, only in Cargo.lock). Tauri stays at 2.12.7: 2.13 needs gtk 0.19 and webkit2gtk 3 on Linux, and
+      the npm side has to move with it
+- [x] Windows: tools/test-all.ps1's steps, the Office suites and the PDF/A tests passed. Linux: tools/linux.sh test (83)
+- [x] Android: debug builds; PDF, RAR 4, RAR 5 and solid RAR 5 comics open on Android 11 (32-bit x86). Android 7 starts
+      (its stock WebView gets the "update WebView" page); the armv7 library builds. The arm64 app builds, not tried on a phone. (The
+      form script patches came after the emulator checks; the viewer runs no form scripts)
+- [x] A crash with a form open (0xc0000005, in 0.9.20 too; it ended whole runs of tools/app-test.mjs): MuPDF's form
+      scripts kept the fz_context of the thread that turned them on, and Paginaut's contexts are one per thread; once
+      that thread had ended, the next script used freed memory. build-mupdf.ps1 patches pdf-js.c and pdf-form.c: each use
+      takes the caller's context. Unit test: form_scripts_outlive_the_thread_that_started_them.
+      Ten whole runs of app-test.mjs since: no crash; 7 passed all 59 checks, 3 failed one or two where a text box wasn't open
+      (also seen before the patch, never when that part runs alone; an unchanged box closes when the window loses focus)
+- [x] A form script that made `event` throw when read (a getter on event.value) closed the app as the page was shown:
+      such a result now counts as no script (build-mupdf.ps1). Unit test: a_form_script_that_breaks_its_event_does_no_harm
+- [ ] veraPDF over the PDF/A results with MuPDF 1.28.7
+- When MuPDF changes, delete native/mupdf/build in the WSL checkouts first (~/paginaut, 22.04's /root/paginaut-release):
+  make goes by dates, and a release's older files keep objects of the version before. Done for 1.28.7
+
 ## 0.9.20 (Windows, Linux) and Android 0.6.11: fixes from four reviews and from Codex's list
 Versions set 2026-12-23. No new features; every fix is in BUGS.md (the sections of 2026-12-23).
 - [x] Signatures: a signed file whose pages were changed after signing is told apart from one with only comments or

@@ -1,11 +1,12 @@
 // The Redact pane (right side, like Sign and Convert, so the page makes room for it): mark (by hand or by search),
 // then remove or cover; and Sanitize.
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import { X } from "lucide-preact";
 import { docSigs } from "../dsc";
 import { foundText } from "../hits";
+import { isClean, leftText, leftToast, type LeftFound } from "../leftovers";
 import {
-  applyRedactions, checkHits, clearMarks, findAll, markAll, PATTERNS, redactAreas, redactMarks, redactTab, refreshMarks, sanitize, stopRedact,
+  applyRedactions, checkHits, clearMarks, findAll, findLeftovers, markAll, PATTERNS, redactAreas, redactMarks, redactTab, refreshMarks, sanitize, stopRedact,
 } from "../redact";
 import { bookScreen } from "../modes";
 import { pane } from "../panes";
@@ -42,6 +43,10 @@ function RedactBody({ tab }: { tab: Tab }) {
   const [what, setWhat] = useState(1 | 2 | 4);
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
+  // Where the words last removed still are, and all that were looked for.
+  const [left, setLeft] = useState<{ found: LeftFound; words: string[] } | null>(null);
+  const stopLooking = useRef<(() => void) | null>(null);
+  useEffect(() => () => stopLooking.current?.(), []);
   // Undo and redo change the marks too.
   const version = tab.historyVersion.value;
   useEffect(() => {
@@ -97,22 +102,44 @@ function RedactBody({ tab }: { tab: Tab }) {
     }
   };
 
+  /** Looks for removed words in the rest of the document, and shows where they are. Null: stopped, or it couldn't. */
+  const look = async (words: string[]): Promise<LeftFound | null> => {
+    if (!words.length) return null;
+    setBusy("Checking the rest of the file…");
+    try {
+      const found = await findLeftovers(tab, words, (stop) => (stopLooking.current = stop));
+      setLeft(found && !isClean(found) ? { found, words } : null);
+      return found;
+    } catch (e) {
+      setError(`Couldn't check the rest of the file: ${e}`);
+      return null;
+    } finally {
+      stopLooking.current = null;
+      setBusy("");
+    }
+  };
+
   const apply = async () => {
     const how = cover
       ? "The marked places get covered with boxes. The text stays in the file underneath: anyone can still copy or search it. Use this only to hide things from view."
-      : "What's under the marks — text, picture pixels, drawings — is deleted from the pages, and checked afterwards. Save to make it permanent (Save a copy keeps the original as it is).";
+      : "What's under the marks — text, picture pixels, drawings — is deleted from the pages, with the hidden copies tagged PDFs keep of it. The rest of the file is then checked for the same words. Save to make it permanent (Save a copy keeps the original as it is).";
     const go = await ask(cover ? "Cover the marked places?" : "Remove what's under the marks?", how, [
       { label: cover ? "Cover" : "Remove", value: "go", primary: true },
       { label: "Cancel", value: "cancel" },
     ]);
     if (go !== "go") return;
     setError("");
+    setLeft(null);
     setBusy(cover ? "Covering…" : "Removing…");
     try {
       const r = await applyRedactions(tab, cover, rgbOf(color), labelOn ? label.trim() : "");
       if (cover) showToast(`Covered ${r.marks} ${r.marks === 1 ? "place" : "places"} on ${r.pages} ${r.pages === 1 ? "page" : "pages"}. The text is still underneath (${r.left} letters). Ctrl+Z to undo`, 9000);
       else if (r.left) showToast(`Removed under ${r.marks} marks, but ${r.left} letters can still be read there (drawn in an unusual way). Check those places before sharing.`, 12000);
-      else showToast(`Removed what was under ${r.marks} ${r.marks === 1 ? "mark" : "marks"} on ${r.pages} ${r.pages === 1 ? "page" : "pages"} · checked: nothing readable left · save to keep it`, 9000);
+      if (cover) return;
+      const found = await look(r.terms.words);
+      if (r.left) return;
+      const done = `Removed what was under ${r.marks} ${r.marks === 1 ? "mark" : "marks"} on ${r.pages} ${r.pages === 1 ? "page" : "pages"}`;
+      showToast(`${done} · checked: nothing readable left there; ${leftToast(found, r.terms.words.length, r.terms.more)} · save to keep it`, 12000);
     } catch (e) {
       setError(String(e));
     } finally {
@@ -250,7 +277,7 @@ function RedactBody({ tab }: { tab: Tab }) {
           </button>
         </div>
         <span class={cover ? "rd-warn" : "hint"}>
-          {cover ? "Not secure: the text stays in the file under the boxes and can still be copied or searched." : "Secure: what's under the marks is deleted, then checked."}
+          {cover ? "Not secure: the text stays in the file under the boxes and can still be copied or searched." : "Secure: what's under the marks is deleted, then the rest of the file is checked for the same words."}
         </span>
         <div class="ps-line">
           <span class="hint">Box</span>
@@ -261,6 +288,12 @@ function RedactBody({ tab }: { tab: Tab }) {
           {labelOn && <input class="inp sm" value={label} onInput={(e) => setLabel((e.target as HTMLInputElement).value)} onKeyDown={(e) => e.stopPropagation()} />}
         </div>
       </section>
+
+      {left && <StillThere tab={tab} left={left.found} busy={!!busy} again={() => void look(left.words).then((f) => f && isClean(f) && showToast("Not found in the rest of the file any more"))} find={(w) => {
+        setQuery(w);
+        setRegex(false);
+        void find(w, false, false);
+      }} close={() => setLeft(null)} />}
 
       <section class="pane-sec">
         <h3>Sanitize the whole document</h3>
@@ -288,5 +321,68 @@ function RedactBody({ tab }: { tab: Tab }) {
         </button>
       </div>
     </aside>
+  );
+}
+
+/** Where the removed words still are: to look at and decide, nothing is taken out by itself (a common word, or a short
+ *  number, can be there for good reasons). */
+function StillThere(p: { tab: Tab; left: LeftFound; busy: boolean; again: () => void; find: (word: string) => void; close: () => void }) {
+  const { pages, groups, unread, words } = p.left;
+  const go = (view: number) => (
+    <button key={view} class="linkish" onClick={() => p.tab.viewer?.goToPage(view)}>
+      {view + 1}
+    </button>
+  );
+  const kinds = new Set(groups.map((g) => g.kind));
+  return (
+    <section class="pane-sec rd-left" aria-label="Still in the file">
+      <h3>Still in the file</h3>
+      {(pages.length > 0 || groups.length > 0) && <span class="rd-warn">Words you removed are still in {leftText(p.left)}. Look whether they should go too.</span>}
+      {groups.map((g) => (
+        <div key={g.kind} class="rd-place">
+          <strong>{g.name}</strong>
+          {g.places.slice(0, 5).map((x, i) => (
+            <span key={i} class="hint">
+              “{x.text}”{x.page !== null && <> · page {go(x.page)}</>}
+            </span>
+          ))}
+          {g.places.length > 5 && <span class="hint">and {g.places.length - 5} more</span>}
+        </div>
+      ))}
+      {pages.length > 0 && (
+        <div class="rd-place">
+          <strong>On {pages.length === 1 ? "1 page" : `${pages.length} pages`}</strong>
+          <span class="hint rd-pages">
+            {pages.slice(0, 40).map((x) => go(x.view))}
+            {pages.length > 40 && "…"}
+          </span>
+          <span class="hint">Find one to mark it:</span>
+          <div class="rd-chips">
+            {words.filter((w) => pages.some((x) => x.words.includes(w))).slice(0, 12).map((w) => (
+              <button key={w} class="btn ghost sm" title={`Find “${w}”`} disabled={p.busy} onClick={() => p.find(w)}>
+                {w.length > 28 ? `${w.slice(0, 27)}…` : w}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+      {unread.length > 0 && (
+        <span class="rd-warn">
+          {unread.length === 1 ? "Page" : "Pages"} {unread.slice(0, 12).map((v) => v + 1).join(", ")}
+          {unread.length > 12 ? "…" : ""} couldn't be read: look there yourself.
+        </span>
+      )}
+      {(kinds.has("details") || kinds.has("comment") || kinds.has("script") || kinds.has("file")) && <span class="hint">Sanitize, below, takes out document details, comments, scripts and attached files.</span>}
+      {kinds.has("bookmark") && <span class="hint">Rename or delete bookmarks in the Bookmarks panel.</span>}
+      <span class="hint">Pictures and what's inside attached files aren't read.</span>
+      <div class="ps-line">
+        <button class="btn sm" disabled={p.busy} onClick={p.again}>
+          Check again
+        </button>
+        <button class="btn ghost sm" onClick={p.close}>
+          Dismiss
+        </button>
+      </div>
+    </section>
   );
 }

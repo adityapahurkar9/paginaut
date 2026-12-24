@@ -337,7 +337,7 @@ pub async fn area_text(state: State<'_, AppState>, doc: DocId, page: usize, area
 #[tauri::command]
 pub async fn paragraphs(state: State<'_, AppState>, doc: DocId, page: usize) -> Res<Vec<crate::engine::Paragraph>> {
     let engine = state.engine.clone();
-    blocking(move || engine.doc(doc)?.paragraphs(page)).await
+    blocking(move || engine.doc(doc)?.paragraphs_to_edit(page)).await
 }
 
 /// Replaces a paragraph's text (one undo step).
@@ -443,6 +443,13 @@ pub async fn redact_clear(state: State<'_, AppState>, doc: DocId) -> Res<usize> 
 pub async fn redact_apply(state: State<'_, AppState>, doc: DocId, cover: bool, rgb: [f32; 3], label: String) -> Res<crate::engine::Redacted> {
     let engine = state.engine.clone();
     blocking(move || engine.doc(doc)?.redact_apply(cover, rgb, &label)).await
+}
+
+/// Where words that were removed still are in the document (`cancel` with `sid` stops it).
+#[tauri::command]
+pub async fn redact_leftovers(state: State<'_, AppState>, doc: DocId, words: Vec<String>, sid: u64) -> Res<crate::engine::leftovers::Leftovers> {
+    let engine = state.engine.clone();
+    blocking(move || engine.leftovers(doc, &words, sid)).await
 }
 
 /// Checks the document against PDF/A-`part` (1, 2 or 3) level b.

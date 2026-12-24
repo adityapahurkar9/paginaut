@@ -439,6 +439,14 @@ fn edges(pages: &[Vec<Word>], sizes: &[[f32; 2]]) -> Vec<Vec<bool>> {
         let t = t.strip_prefix("page").unwrap_or(t).trim();
         !t.is_empty() && t.split(['/', ' ']).filter(|w| *w != "of" && !w.is_empty()).all(|w| w.chars().all(|c| c.is_ascii_digit()) || w.chars().all(|c| "ivxlcdm".contains(c)))
     };
+    // "Chapter 1", "Chapter 2" ... in large type are titles that differ, not one header over many pages: `exact` counts
+    // them with their numbers told apart.
+    let whole = |words: &[Word], (a, b): (usize, usize)| words[a..b].iter().map(|w| w.0.to_lowercase()).collect::<Vec<_>>().join(" ");
+    let mut heights: Vec<f32> = pages.iter().flatten().map(|w| w.4 - w.2).collect();
+    heights.sort_by(f32::total_cmp);
+    let usual = heights.get(heights.len() / 2).copied().unwrap_or(0.0);
+    let large = |words: &[Word], (a, b): (usize, usize)| words[a..b].iter().all(|w| w.4 - w.2 >= 1.3 * usual);
+    let mut exact: HashMap<String, usize> = HashMap::new();
     let mut count: HashMap<String, usize> = HashMap::new();
     for (p, words) in pages.iter().enumerate() {
         let mut seen = std::collections::HashSet::new();
@@ -447,6 +455,7 @@ fn edges(pages: &[Vec<Word>], sizes: &[[f32; 2]]) -> Vec<Vec<bool>> {
                 let s = shape(words, l);
                 if s.chars().any(char::is_alphabetic) && seen.insert(s.clone()) {
                     *count.entry(s).or_default() += 1;
+                    *exact.entry(whole(words, l)).or_default() += 1;
                 }
             }
         }
@@ -460,7 +469,8 @@ fn edges(pages: &[Vec<Word>], sizes: &[[f32; 2]]) -> Vec<Vec<bool>> {
             for l in lines_of(words) {
                 if near_edge(words, l, sizes[p][1]) {
                     let s = shape(words, l);
-                    let repeated = pages.len() >= 2 && s.chars().any(char::is_alphabetic) && count.get(&s).copied().unwrap_or(0) >= need;
+                    let repeated = pages.len() >= 2 && s.chars().any(char::is_alphabetic) && count.get(&s).copied().unwrap_or(0) >= need
+                        && (!large(words, l) || exact.get(&whole(words, l)).copied().unwrap_or(0) >= need);
                     if repeated || page_number(words, l) {
                         keep[l.0..l.1].iter_mut().for_each(|k| *k = false);
                     }
@@ -1008,6 +1018,23 @@ mod tests {
         assert_eq!(key("(12)", &n).0, "#-12");
         assert!(is_marker("1.") && is_marker("(a)") && is_marker("iv.") && is_marker("2.3.1") && !is_marker("Hello.") && !is_marker("2020"));
         assert!(is_bullet("•") && !is_bullet("a"));
+    }
+
+    #[test]
+    fn large_titles_that_differ_are_compared() {
+        let kept = |top: &dyn Fn(usize) -> String, h: f32| {
+            let pages: Vec<Vec<Word>> = (1..=4)
+                .map(|n| {
+                    let mut w: Vec<Word> = top(n).split(' ').enumerate().map(|(i, t)| Word(t.into(), 60.0 + 50.0 * i as f32, 30.0, 100.0, 30.0 + h, u8::from(i == 0))).collect();
+                    w.extend("some text as body text goes on".split(' ').enumerate().map(|(i, t)| Word(t.into(), 60.0 + 50.0 * i as f32, 300.0, 100.0, 312.0, u8::from(i == 0))));
+                    w
+                })
+                .collect();
+            edges(&pages, &[[595.0, 842.0]; 4]).iter().all(|k| k[0] && k[1])
+        };
+        assert!(kept(&|n| format!("Chapter {n}"), 24.0));
+        assert!(!kept(&|n| format!("Report {n}"), 12.0));
+        assert!(!kept(&|_| "Company name".into(), 24.0));
     }
 
     #[test]

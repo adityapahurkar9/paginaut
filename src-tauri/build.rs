@@ -19,6 +19,7 @@ const LIBARCHIVE: &[&str] = &[
     "archive_blake2s_ref.c",
     "archive_blake2sp_ref.c",
     "archive_check_magic.c",
+    "archive_crc32.c",
     "archive_entry.c",
     "archive_entry_sparse.c",
     "archive_entry_xattr.c",

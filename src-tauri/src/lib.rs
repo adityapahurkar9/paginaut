@@ -325,6 +325,7 @@ fn run_desktop() {
             desk::redact_mark,
             desk::redaction_pages,
             desk::redact_apply,
+            desk::redact_leftovers,
             desk::redact_clear,
             desk::sanitize,
             desk::pdfa_check,

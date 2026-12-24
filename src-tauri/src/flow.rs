@@ -133,8 +133,23 @@ pub fn document(d: &Doc, order: &[usize], progress: &mut dyn FnMut(usize, usize)
     }
     if order.len() >= 2 {
         let many = (order.len() / 2).max(2);
+        // "Chapter 1", "Chapter 2" ... in large type are titles that differ, not one header over many pages.
+        let mut exact: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        let mut sizes: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
+        for (blocks, h) in pages.iter().zip(&heights) {
+            for block in blocks {
+                if let Block::Para(p) = block {
+                    *sizes.entry(p.s.to_bits()).or_default() += p.t.chars().count();
+                    if near_edge(p, *h) {
+                        *exact.entry(whole(&p.t)).or_default() += 1;
+                    }
+                }
+            }
+        }
+        let body = sizes.into_iter().max_by_key(|&(s, n)| (n, std::cmp::Reverse(s))).map_or(0.0, |(s, _)| f32::from_bits(s));
+        let title = |p: &Paragraph| p.s >= 1.3 * body && exact.get(&whole(&p.t)).is_none_or(|&n| n < many);
         for (blocks, h) in pages.iter_mut().zip(heights) {
-            blocks.retain(|b| !matches!(b, Block::Para(p) if near_edge(p, h) && edges.get(&key(&p.t)).is_some_and(|&n| n >= many)));
+            blocks.retain(|b| !matches!(b, Block::Para(p) if near_edge(p, h) && edges.get(&key(&p.t)).is_some_and(|&n| n >= many) && !title(p)));
         }
     }
     Ok(pages)
@@ -147,6 +162,11 @@ fn near_edge(p: &Paragraph, height: f32) -> bool {
 /// Text compared across pages, with numbers left out ("Page 3 of 9" and "Page 4 of 9" are the same footer).
 fn key(t: &str) -> String {
     t.chars().filter(|c| !c.is_ascii_digit() && !c.is_whitespace()).collect::<String>().to_lowercase()
+}
+
+/// The same with its numbers: "Chapter 1" and "Chapter 2" are two.
+fn whole(t: &str) -> String {
+    t.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
 }
 
 /// Bullets drawn with symbol fonts arrive as private-use characters (U+F0B7…): a plain bullet instead.

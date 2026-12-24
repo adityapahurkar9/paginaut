@@ -6,6 +6,7 @@ import { authorName } from "./annots";
 import { DOC_STEP } from "./edits";
 import { formsChanged } from "./forms";
 import { onShown } from "./hits";
+import { leftFound, type LeftFound } from "./leftovers";
 import { closePane, openPane, pane } from "./panes";
 import { activeTab, showToast, type Tab } from "./store";
 
@@ -185,6 +186,18 @@ export async function applyRedactions(tab: Tab, cover: boolean, rgb: [number, nu
   const r = await api.redactApply(tab.info.value!.docId, cover, rgb, label);
   if (r.marks) changed(tab);
   return r;
+}
+
+/** Looks for removed words in the rest of the document. Null when it was stopped (`stop` gets how to). */
+export async function findLeftovers(tab: Tab, words: string[], stop: (cancel: () => void) => void): Promise<LeftFound | null> {
+  const info = tab.info.value!;
+  const sid = newId();
+  stop(() => void api.cancel([sid]));
+  const r = await api.redactLeftovers(info.docId, words, sid).catch((e) => {
+    if (String(e) === "stopped") return null;
+    throw e;
+  });
+  return r && leftFound(r, tab.edits.value?.order ?? Array.from({ length: info.pageCount }, (_, i) => i));
 }
 
 /** Takes things out of the whole document (one undo step). */

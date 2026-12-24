@@ -56,6 +56,16 @@ fn main() {
         check("edited paragraph found", false, String::new());
     }
 
+    // A title made longer goes on along its line; it isn't put on the text under it.
+    {
+        let title = d.paragraphs_to_edit(0).unwrap().into_iter().find(|p| p.l.len() == 1 && p.t.contains("Page 1")).unwrap();
+        let long = format!("{} and more words", title.t.trim());
+        d.edit_text(0, &TextEdit { para: title.clone(), text: long.clone(), runs: None }).unwrap();
+        let now = d.paragraphs(0).unwrap().into_iter().find(|p| p.t.contains("and more"));
+        check("a longer title stays on its line", now.as_ref().is_some_and(|n| n.l.len() == 1 && n.t.trim() == long), format!("room {} / {:?}", title.room, now.map(|n| (n.t, n.l.len()))));
+        d.undo(false).unwrap();
+    }
+
     // Undo brings the old text back; redo the edit.
     d.undo(false).unwrap();
     let flat = page_text(&d).split_whitespace().collect::<Vec<_>>().join(" ");

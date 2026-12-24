@@ -254,6 +254,8 @@ export interface Paragraph {
   t: string;
   /** The text in runs of one style ([text, 1 bold | 2 italic]) when it mixes them. */
   u?: [string, number][];
+  /** How wide new text can be before it wraps, where that's more than the paragraph is. */
+  room?: number;
 }
 
 /** A table read from a page: where (relative to the page origin), its column and row lines,
@@ -308,6 +310,16 @@ export interface Properties {
 }
 
 /** A PDF/A check (engine/pdfa.rs): what the file claims, and each rule it breaks. */
+/** Where words that were removed still are in a document. */
+export interface Leftovers {
+  /** Pages of the file whose text has them, with the words. */
+  pages: [number, string[]][];
+  /** kind: tag, bookmark, details, comment, field, link, file, script or other. */
+  places: { kind: string; page: number | null; word: string; text: string }[];
+  /** Pages whose text couldn't be read. */
+  unread: number[];
+}
+
 export interface PdfaReport {
   claim: { part: number; conformance: string } | null;
   part: number;
@@ -562,9 +574,12 @@ export const api = {
   redactionPages: (doc: number) => invoke<[number, number][]>("redaction_pages", { doc }),
   redactClear: (doc: number) => invoke<number>("redact_clear", { doc }),
   /** Applies every mark (one undo step): removes what's under them, or with `cover` only covers it.
-   *  left: letters still readable under the boxes (0 when removing worked). */
+   *  left: letters still readable under the boxes (0 when removing worked). terms: what to look for in the rest of the
+   *  document (redactLeftovers); `more`: not everything that was removed is in it. */
   redactApply: (doc: number, cover: boolean, rgb: [number, number, number], label: string) =>
-    invoke<{ pages: number; marks: number; left: number }>("redact_apply", { doc, cover, rgb, label }),
+    invoke<{ pages: number; marks: number; left: number; terms: { words: string[]; more: boolean } }>("redact_apply", { doc, cover, rgb, label }),
+  /** Where removed words still are: on pages, and beside them (bookmarks, title, comments…). Cancelling `sid` stops it. */
+  redactLeftovers: (doc: number, words: string[], sid: number) => invoke<Leftovers>("redact_leftovers", { doc, words, sid }),
   /** Takes out metadata (1), scripts (2), attached files (4), comments (8), hidden text (16); one undo step. */
   sanitize: (doc: number, what: number) => invoke<{ meta: number; scripts: number; files: number; comments: number; hidden: number }>("sanitize", { doc, what }),
   /** Checks the document against PDF/A-`part` (1, 2 or 3) level b. */

@@ -772,6 +772,11 @@ impl Document {
         serde_json::from_str(&json).map_err(|e| e.to_string())
     }
 
+    /// Text beside what the pages show, by kind and page, as JSON (see fo_pdf_elsewhere_json).
+    pub fn elsewhere_json(&self) -> Result<String> {
+        with_kind(self.1, |c| take_string(c, unsafe { fo_pdf_elsewhere_json(c, self.0) }).ok_or_else(|| last_error(c)))
+    }
+
     /// Takes metadata, scripts, attachments, comments or hidden text out (see fo_pdf_sanitize).
     pub fn sanitize(&self, what: i32) -> Result<String> {
         with_kind(self.1, |c| take_string(c, unsafe { fo_pdf_sanitize(c, self.0, what) }).ok_or_else(|| last_error(c)))
@@ -877,14 +882,16 @@ impl Page {
         })
     }
 
-    /// Applies this page's redaction marks (see fo_pdf_redact_apply): (marks, letters left under them).
-    pub fn redact_apply(&self, cover: bool, rgb: [f32; 3], label: &str) -> Result<(usize, usize)> {
+    /// Applies this page's redaction marks (see fo_pdf_redact_apply): (marks, letters left under them, the text taken
+    /// out, a line for each stretch of it).
+    pub fn redact_apply(&self, cover: bool, rgb: [f32; 3], label: &str) -> Result<(usize, usize, String)> {
         let l = CString::new(label).unwrap_or_default();
         with_kind(self.1, |c| {
             let mut left: c_int = 0;
-            match unsafe { fo_pdf_redact_apply(c, self.0, cover as c_int, rgb.as_ptr(), l.as_ptr(), &mut left) } {
+            let mut removed = std::ptr::null_mut();
+            match unsafe { fo_pdf_redact_apply(c, self.0, cover as c_int, rgb.as_ptr(), l.as_ptr(), &mut left, &mut removed) } {
                 n if n < 0 => Err(last_error(c)),
-                n => Ok((n as usize, left.max(0) as usize)),
+                n => Ok((n as usize, left.max(0) as usize, take_string(c, removed).unwrap_or_default())),
             }
         })
     }

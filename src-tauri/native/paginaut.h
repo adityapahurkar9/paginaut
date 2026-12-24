@@ -210,8 +210,12 @@ int fo_pdf_attachment_remove(fo_ctx *c, fo_doc *d, int idx);
 char *fo_pdf_redaction_pages_json(fo_ctx *c, fo_doc *d);
 /* Applies a page's redaction marks (inside the caller's undo step): cover 0 removes what's
  * under them, 1 only covers it; boxes drawn in rgb with `label` (or none). Returns the number
- * of marks; *left gets the letters still readable under them after removing. */
-int fo_pdf_redact_apply(fo_ctx *c, fo_page *p, int cover, const float rgb[3], const char *label, int *left);
+ * of marks; *left gets the letters still readable under them after removing, *removed (NULL if
+ * nothing was) the text taken out, a line for each stretch of it; free it with fo_free. */
+int fo_pdf_redact_apply(fo_ctx *c, fo_page *p, int cover, const float rgb[3], const char *label, int *left, char **removed);
+/* Text the document holds beside what its pages show: JSON [{"k":kind,"p":page or -1,"t":text}]. Kinds: tag (hidden
+ * copies: ActualText, Alt…), bookmark, details, comment, field, link, file (names), script, other. */
+char *fo_pdf_elsewhere_json(fo_ctx *c, fo_doc *d);
 /* Takes out (inside the caller's undo step): what & 1 metadata, 2 scripts, 4 attached files,
  * 8 comments, 16 hidden text. JSON {"meta","scripts","files","comments","hidden"}: how many went. */
 char *fo_pdf_sanitize(fo_ctx *c, fo_doc *d, int what);

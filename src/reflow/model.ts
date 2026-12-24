@@ -116,6 +116,9 @@ function dominant(sizes: Map<number, number>) {
 
 /** Normalised text of a header/footer candidate: digits don't matter ("Page 12" = "Page 7"). */
 const zoneKey = (t: string) => t.toLowerCase().replace(/\d+/g, "#").replace(/\s+/g, " ").trim();
+const exactKey = (t: string) => t.toLowerCase().replace(/\s+/g, " ").trim();
+/** How much larger than the body text a title at the edge of a page is, at least. */
+const TITLE = 1.3;
 const PAGE_NUMBER = /^(page\s*)?([a-z]?-?\d+)(\s*(of|\/)\s*\d+)?$/i;
 // A Roman page number as front matter carries them: a real numeral, small (i to lxxxix), all in one case. Any word
 // of the Roman letters used to pass, so "CV", "Civil", "Mid" or "DVD" at the head of a page was left out.
@@ -325,6 +328,8 @@ export class Analysis {
   private base: (PageBase | undefined)[];
   readonly bodySize: number;
   private zoneCount = new Map<string, number>();
+  /** The same with the numbers told apart: "Chapter 1" and "Chapter 2" are two. */
+  private exactCount = new Map<string, number>();
   private repeatMin: number;
   /** Pages whose number is a capital numeral at the top. */
   private capitals: Set<RawPage>;
@@ -354,8 +359,8 @@ export class Analysis {
         for (const t of texts) {
           if (pics.some((p) => centreIn(t.box, p.box))) continue;
           const z = this.zone(raw, t);
-          if (z) this.zoneCount.set(z, (this.zoneCount.get(z) ?? 0) + 1);
           const w = t.runs.map((r) => r.t).join("");
+          if (z) this.zoneCount.set(z, (this.zoneCount.get(z) ?? 0) + 1), this.exactCount.set(exactKey(w), (this.exactCount.get(exactKey(w)) ?? 0) + 1);
           if (z.startsWith("T:") && isPageNumber(w) && !isPageNumber(w, true)) tops.set(page, w.trim());
         }
       }
@@ -376,8 +381,11 @@ export class Analysis {
   private isRunning(raw: RawPage, t: TextItem) {
     const z = this.zone(raw, t);
     if (!z) return false;
-    if (isPageNumber(t.runs.map((r) => r.t).join(""), z.startsWith("T:") && !this.capitals.has(raw))) return true;
-    return (this.zoneCount.get(z) ?? 0) >= this.repeatMin;
+    const w = t.runs.map((r) => r.t).join("");
+    if (isPageNumber(w, z.startsWith("T:") && !this.capitals.has(raw))) return true;
+    if ((this.zoneCount.get(z) ?? 0) < this.repeatMin) return false;
+    // "Chapter 1", "Chapter 2" … in large type are titles that differ, not one header over many pages.
+    return t.size < TITLE * this.bodySize || (this.exactCount.get(exactKey(w)) ?? 0) >= this.repeatMin;
   }
 
   /** Items of file page `src` after your corrections, in reading order. */

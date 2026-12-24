@@ -4,16 +4,16 @@ What Paginaut is built from and ships with, where each comes from, and how to up
 these every few months, and straight away when one of them announces a security fix (most of them
 read files that can come from anyone: a bug in a parser is a way in).
 
-Versions as of 2026-10-05 (veraPDF, a test tool: 2026-10-26). Licences matter: Paginaut is AGPL-3.0, so everything here must be
+Versions as of 2026-10-05 (MuPDF, libarchive, unarr and the Rust crates: 2026-12-23; veraPDF, a test tool: 2026-10-26). Licences matter: Paginaut is AGPL-3.0, so everything here must be
 compatible with it (no RarLab unRAR code, for one: its licence forbids rebuilding a RAR compressor).
 
 ## Read files from anyone (update first)
 
 | What | Version | Where it lives | How to update |
 |---|---|---|---|
-| **MuPDF** (PDF, XPS, EPUB, CBZ, images; and the libraries it bundles: FreeType, HarfBuzz, libjpeg, OpenJPEG, jbig2dec, lcms2, MuJS, zlib, Brotli, Gumbo, Extract, Tesseract, Leptonica, zint, zxing-cpp, cmark-gfm) | 1.28.5 | `native/mupdf` (not in git) | New source from mupdf.com/releases into `native/mupdf`, then `native/build-mupdf.ps1` (Windows) and `native/build-mupdf-android.sh` (each Android ABI). Watch for API changes in `src-tauri/native/paginaut.c`. The `mupdf` npm package (tests only) follows it. |
-| **libarchive** (RAR 5 comic books; only its RAR 5 reader is used) | 3.8.9 | `src-tauri/native/libarchive` (vendored subset) | Copy the same files from a new release over these (the list is `LIBARCHIVE` in `src-tauri/build.rs`); keep `paginaut_config.h`. Test with RAR 5 comics, plain and solid. |
-| **unarr** (RAR 1.5 to 4 comic books, solid ones included) | 1.2.0, commit in `src-tauri/native/unarr/COMMIT` | `src-tauri/native/unarr` (vendored subset: `common`, `rar`, PPMd from `lzmasdk`) | Copy those folders from github.com/selmf/unarr at a newer commit; regenerate `unarr.h` from `unarr.h.in` (version numbers); record the commit. Test with RAR 4 comics, plain and solid. |
+| **MuPDF** (PDF, XPS, EPUB, CBZ, images; and the libraries it bundles: FreeType, HarfBuzz, libjpeg, OpenJPEG, jbig2dec, lcms2, MuJS, zlib, Brotli, Gumbo, Extract, Tesseract, Leptonica, zint, zxing-cpp, cmark-gfm) | 1.28.7 | `native/mupdf` (not in git) | New source from mupdf.com/releases into `native/mupdf`, then `native/build-mupdf.ps1` (Windows) and `native/build-mupdf-android.sh` (each Android ABI). Watch for API changes in `src-tauri/native/paginaut.c`. The `mupdf` npm package (tests only) follows it. |
+| **libarchive** (RAR 5 comic books; only its RAR 5 reader is used) | 3.8.12 | `src-tauri/native/libarchive` (vendored subset) | Copy the same files from a new release over these (the files built are listed in `LIBARCHIVE` in `src-tauri/build.rs`); keep `paginaut_config.h`. Test with RAR 5 comics, plain and solid. |
+| **unarr** (RAR 1.5 to 4 comic books, solid ones included) | 1.2.1, commit in `src-tauri/native/unarr/COMMIT` | `src-tauri/native/unarr` (vendored subset: `common`, `rar`, PPMd from `lzmasdk`) | Copy those folders from github.com/selmf/unarr at a newer commit; regenerate `unarr.h` from `unarr.h.in` (version numbers); record the commit. Test with RAR 4 comics, plain and solid. |
 | **WebView2** (Windows: draws the app) | Evergreen | Installed with Windows / by Microsoft | Updates itself. The installer makes sure it's there. |
 | **Android System WebView** (draws the Android app) | Whatever the phone has (79 or later needed) | The phone | Updates through the Play Store. Old ones (83 on stock Android 11 images) miss some CSS effects. |
 

@@ -544,3 +544,45 @@ test("changes on their way are in the file first, and none is taken while it's w
   void A.api.docUndo(1, true);
   assert.equal(on.length, 4);
 });
+
+// ---------------------------------------------------------------- redaction: where the removed words still are
+
+test("removed words elsewhere are told by place, for the pages as they're shown", async () => {
+  const L = await load("leftovers.ts");
+  const place = (kind, page, word = "4417", text = `about ${word}`) => ({ kind, page, word, text });
+  // Page 2 of the file was deleted from view, and page 0 is shown last.
+  const f = L.leftFound({ pages: [[0, ["4417"]], [2, ["4417"]], [3, ["Smith", "4417"]]], places: [place("comment", 2), place("comment", 0), place("bookmark", null), place("odd", null)], unread: [2, 1] }, [3, 1, 0]);
+  assert.deepEqual(f.pages, [{ view: 0, words: ["Smith", "4417"] }, { view: 2, words: ["4417"] }]);
+  assert.deepEqual(f.groups.map((g) => g.name), ["1 bookmark", "1 comment", "1 other place"]);
+  assert.equal(f.groups[1].places[0].page, 2);
+  assert.deepEqual(f.unread, [1]);
+  assert.deepEqual(f.words, ["4417", "Smith"]);
+  assert.equal(L.leftText(f), "1 bookmark, 1 comment, 1 other place and 2 pages");
+  assert.equal(L.isClean(f), false);
+});
+
+test("a check that didn't see everything isn't taken for a clean one", async () => {
+  const L = await load("leftovers.ts");
+  const none = L.leftFound({ pages: [], places: [], unread: [] }, [0, 1]);
+  assert.equal(L.isClean(none), true);
+  assert.match(L.leftToast(none, 2, false), /^the words weren't found elsewhere \(pictures and attached files aren't read\)$/);
+  assert.match(L.leftToast(none, 300, true), /^the first 300 words and phrases weren't found/);
+  assert.match(L.leftToast(none, 0, false), /no words to look for/);
+  assert.match(L.leftToast(null, 2, false), /couldn't be checked/);
+  const unread = L.leftFound({ pages: [], places: [], unread: [1] }, [0, 1]);
+  assert.equal(L.isClean(unread), false);
+  assert.match(L.leftToast(unread, 2, false), /1 page couldn't be read/);
+  assert.match(L.leftToast(L.leftFound({ pages: [[1, ["x"]]], places: [], unread: [] }, [0, 1]), 1, false), /still in page 2: see the Redact pane/);
+});
+
+// ---------------------------------------------------------------- titles at the top of every page
+
+test("large titles that differ by their number are kept; running headers and page numbers aren't", async () => {
+  const M = await load("reflow/model.ts");
+  const line = (t, y, z) => ({ t: "p", x: [60, y, 60 + t.length * z * 0.5, y + z * 1.2], l: [{ x: [60, y, 60 + t.length * z * 0.5, y + z * 1.2], s: [[t, z, 0]] }] });
+  const book = (top, z) => Array.from({ length: 6 }, (_, i) => ({ w: 595, h: 842, b: [line(top(i + 1), 30, z), line(`Some text of page ${i + 1} that goes on for a while, as body text does.`, 200, 12), line(`Page ${i + 1} of 6`, 810, 9)] }));
+  const heads = (pages) => M.buildFlow([0, 1, 2, 3, 4, 5], pages).blocks.map((b) => M.textOf(b)).filter((t) => !/^Some text/.test(t));
+  assert.deepEqual(heads(book((n) => `Chapter ${n}`, 24)), [1, 2, 3, 4, 5, 6].map((n) => `Chapter ${n}`));
+  assert.deepEqual(heads(book((n) => `Yearly report, page ${n}`, 10)), []);
+  assert.deepEqual(heads(book(() => "Company name", 24)), []);
+});

@@ -1,0 +1,712 @@
+--- a/include/mupdf/pdf/interpret.h
++++ b/include/mupdf/pdf/interpret.h
+@@ -332,7 +332,21 @@
+ 
+ 	newlines: If 0, then minimal whitespace will be produced. If 1,
+ 	then a newline will be sent after every operator.
++
++	drop_hidden_copies: (Paginaut) If true, what the page says a second
++	time where it isn't seen goes with the text, drawings and pictures the
++	filter removes: ActualText, Alt and the like of every tag around them,
++	in the page's content and in the structure tree. The filters then run
++	twice, the first time only to see which tags lose something (a tag is
++	written before what's in it). Needs instance_forms, and no recurse.
++
++	picture_touched: (Paginaut) For that first time, in place of the
++	picture filter: whether a picture will be removed or changed.
++
++	hidden: (Paginaut) Set while drop_hidden_copies is at work.
+ */
++typedef struct pdf_hidden_copies pdf_hidden_copies;
++
+ struct pdf_filter_options
+ {
+ 	int recurse;
+@@ -345,6 +359,10 @@
+ 
+ 	pdf_filter_factory *filters;
+ 	int newlines;
++
++	int drop_hidden_copies;
++	int (*picture_touched)(fz_context *ctx, void *opaque, fz_matrix ctm);
++	pdf_hidden_copies *hidden;
+ };
+ 
+ typedef enum
+--- a/source/pdf/pdf-clean.c
++++ b/source/pdf/pdf-clean.c
+@@ -26,6 +26,8 @@
+ #include <string.h>
+ #include <assert.h>
+ 
++#include "pdf-imp.h"
++
+ static void
+ pdf_filter_xobject(fz_context *ctx, pdf_document *doc, pdf_obj *xobj, pdf_obj *page_res, pdf_filter_options *options, pdf_cycle_list *cycle_up);
+ 
+@@ -366,6 +368,8 @@
+ 	fz_buffer *new_buf = NULL;
+ 	int struct_parents;
+ 	fz_matrix matrix;
++	/* Paginaut: see drop_hidden_copies. Nothing is made then, and NULL returned. */
++	int looking = pdf_hidden_copies_looking(ctx, options->hidden);
+ 
+ 	fz_var(new_xobj);
+ 	fz_var(new_buf);
+@@ -381,16 +385,17 @@
+ 		old_res = page_res;
+ 
+ 	if (pdf_cycle(ctx, &cycle, cycle_up, old_xobj))
+-		return pdf_keep_obj(ctx, old_xobj);
++		return looking ? NULL : pdf_keep_obj(ctx, old_xobj);
+ 
+ 	matrix = pdf_dict_get_matrix(ctx, old_xobj, PDF_NAME(Matrix));
+ 	transform = fz_concat(matrix, transform);
+ 
+ 	fz_try(ctx)
+ 	{
+-		new_xobj = pdf_add_object_drop(ctx, doc, pdf_copy_dict(ctx, old_xobj));
++		if (!looking)
++			new_xobj = pdf_add_object_drop(ctx, doc, pdf_copy_dict(ctx, old_xobj));
+ 		pdf_filter_content_stream(ctx, doc, old_xobj, old_res, transform, options, struct_parents, &new_buf, &new_res, &cycle);
+-		if (!options->no_update)
++		if (!options->no_update && !looking)
+ 		{
+ 			pdf_update_stream(ctx, doc, new_xobj, new_buf, 0);
+ 			pdf_dict_put(ctx, new_xobj, PDF_NAME(Resources), new_res);
+@@ -422,7 +427,28 @@
+ 	contents = pdf_page_contents(ctx, page);
+ 	old_res = pdf_page_resources(ctx, page);
+ 
+-	pdf_filter_content_stream(ctx, doc, contents, old_res, fz_identity, options, struct_parents, &buffer, &new_res, NULL);
++	/* Paginaut: a first run that changes nothing, to know which tags lose something (see drop_hidden_copies). */
++	if (options->drop_hidden_copies && options->instance_forms && !options->recurse)
++	{
++		options->hidden = pdf_new_hidden_copies(ctx);
++		fz_try(ctx)
++		{
++			pdf_filter_content_stream(ctx, doc, contents, old_res, fz_identity, options, struct_parents, &buffer, &new_res, NULL);
++			fz_drop_buffer(ctx, buffer);
++			pdf_drop_obj(ctx, new_res);
++			pdf_hidden_copies_looked(ctx, options->hidden);
++			pdf_filter_content_stream(ctx, doc, contents, old_res, fz_identity, options, struct_parents, &buffer, &new_res, NULL);
++		}
++		fz_always(ctx)
++		{
++			pdf_drop_hidden_copies(ctx, options->hidden);
++			options->hidden = NULL;
++		}
++		fz_catch(ctx)
++			fz_rethrow(ctx);
++	}
++	else
++		pdf_filter_content_stream(ctx, doc, contents, old_res, fz_identity, options, struct_parents, &buffer, &new_res, NULL);
+ 
+ 	fz_try(ctx)
+ 	{
+@@ -1061,6 +1087,8 @@
+ 			area = pdf_dict_get_rect(ctx, link, PDF_NAME(Rect));
+ 			if (rect_touches_redactions(ctx, area, red))
+ 			{
++				/* Paginaut: what the link's tag says of it, too. */
++				pdf_remove_hidden_copies(ctx, pdf_lookup_struct_parent(ctx, red->page->doc, link), 1);
+ 				pdf_array_delete(ctx, annots, k);
+ 				remove_page_link(ctx, red->page, link);
+ 				continue;
+@@ -1084,6 +1112,7 @@
+ 			area = pdf_dict_get_rect(ctx, pdf_annot_obj(ctx, annot), PDF_NAME(Rect));
+ 			if (rect_touches_redactions(ctx, area, red))
+ 			{
++				pdf_remove_hidden_copies(ctx, pdf_lookup_struct_parent(ctx, red->page->doc, pdf_annot_obj(ctx, annot)), 1);
+ 				pdf_delete_annot(ctx, red->page, annot);
+ 				goto restart;
+ 			}
+@@ -1113,6 +1142,12 @@
+ 	}
+ }
+ 
++/* Paginaut: whether a picture is touched by a mark (see picture_touched in pdf_filter_options). */
++static int picture_touched(fz_context *ctx, void *opaque, fz_matrix ctm)
++{
++	return rect_touches_redactions(ctx, fz_transform_rect(fz_unit_rect, ctm), opaque) != 0;
++}
++
+ static
+ void init_redact_filter(fz_context *ctx, pdf_redact_options *redact_opts, struct redact_filter_state *red, pdf_page *page, pdf_annot *target)
+ {
+@@ -1133,6 +1168,9 @@
+ 		red->filter_opts.complete = pdf_redact_end_page;
+ 	red->line_art = line_art;
+ 	red->text = text;
++	red->filter_opts.drop_hidden_copies = 1;
++	if (image_method != PDF_REDACT_IMAGE_NONE)
++		red->filter_opts.picture_touched = picture_touched;
+ 
+ 	red->sanitize_opts.opaque = red;
+ 	if (text == PDF_REDACT_TEXT_REMOVE)
+--- a/source/pdf/pdf-imp.h
++++ b/source/pdf/pdf-imp.h
+@@ -32,6 +32,17 @@
+ 
+ pdf_obj *pdf_lookup_mcid_in_mcids(fz_context *ctx, int id, pdf_obj *mcids);
+ 
++/* Paginaut: see drop_hidden_copies in pdf_filter_options. */
++pdf_hidden_copies *pdf_new_hidden_copies(fz_context *ctx);
++void pdf_drop_hidden_copies(fz_context *ctx, pdf_hidden_copies *h);
++/* The look is over: the next run removes. */
++void pdf_hidden_copies_looked(fz_context *ctx, pdf_hidden_copies *h);
++int pdf_hidden_copies_looking(fz_context *ctx, pdf_hidden_copies *h);
++/* The tag in the structure tree of an annotation or an XObject that is one by itself (StructParent), or NULL. */
++pdf_obj *pdf_lookup_struct_parent(fz_context *ctx, pdf_document *doc, pdf_obj *obj);
++/* Takes the hidden copies out of a tag of the structure tree (if own is set) and of all tags above it. */
++void pdf_remove_hidden_copies(fz_context *ctx, pdf_obj *elem, int own);
++
+ void pdf_repair_page_tree_parents(fz_context *ctx, pdf_document *doc);
+ 
+ pdf_obj *pdf_hash_obj(fz_context *ctx, pdf_document *doc, int num, int include_streams, uint32_t *hash);
+--- a/source/pdf/pdf-op-filter.c
++++ b/source/pdf/pdf-op-filter.c
+@@ -142,8 +142,228 @@
+ 	int text_removed;
+ 	pdf_filter_options *global_options;
+ 	fz_path *path;
++	/* How many tags were open around this content stream (in hidden). */
++	int outer_tags;
+ } pdf_sanitize_processor;
+ 
++/* Paginaut: the hidden copies of text that goes. A tag can say its text (or what its picture shows) a second time, in its
++ * properties or in the structure tree, and so can the tags above it: what was removed could be read there still. */
++
++typedef struct
++{
++	int num;
++	int lost;
++	pdf_obj *elem;
++} open_tag;
++
++struct pdf_hidden_copies
++{
++	/* The first run: nothing is changed, only found out. */
++	int looking;
++	/* Tags are numbered in the order they come, the same in both runs. */
++	int next;
++	/* By number: something in the tag goes. */
++	unsigned char *lost;
++	int lost_len;
++	int lost_cap;
++	/* The tags open now, those around the form being filtered included. */
++	open_tag *open;
++	int depth;
++	int open_cap;
++};
++
++pdf_hidden_copies *
++pdf_new_hidden_copies(fz_context *ctx)
++{
++	pdf_hidden_copies *h = fz_malloc_struct(ctx, pdf_hidden_copies);
++	h->looking = 1;
++	return h;
++}
++
++static void
++close_tags(fz_context *ctx, pdf_hidden_copies *h, int depth)
++{
++	while (h && h->depth > depth)
++		pdf_drop_obj(ctx, h->open[--h->depth].elem);
++}
++
++void
++pdf_drop_hidden_copies(fz_context *ctx, pdf_hidden_copies *h)
++{
++	if (!h)
++		return;
++	close_tags(ctx, h, 0);
++	fz_free(ctx, h->open);
++	fz_free(ctx, h->lost);
++	fz_free(ctx, h);
++}
++
++void
++pdf_hidden_copies_looked(fz_context *ctx, pdf_hidden_copies *h)
++{
++	close_tags(ctx, h, 0);
++	h->looking = 0;
++	h->next = 0;
++}
++
++int
++pdf_hidden_copies_looking(fz_context *ctx, pdf_hidden_copies *h)
++{
++	return h && h->looking;
++}
++
++/* Returns whether something in the tag goes (known in the second run). */
++static int
++open_a_tag(fz_context *ctx, pdf_hidden_copies *h, pdf_obj *elem)
++{
++	int num;
++
++	if (!h)
++		return 0;
++	if (h->depth == h->open_cap)
++	{
++		int cap = h->open_cap ? h->open_cap * 2 : 32;
++		h->open = fz_realloc_array(ctx, h->open, cap, open_tag);
++		h->open_cap = cap;
++	}
++	if (h->looking)
++	{
++		if (h->lost_len == h->lost_cap)
++		{
++			int cap = h->lost_cap ? h->lost_cap * 2 : 256;
++			h->lost = fz_realloc_array(ctx, h->lost, cap, unsigned char);
++			h->lost_cap = cap;
++		}
++		h->lost[h->lost_len++] = 0;
++	}
++	num = h->next++;
++	h->open[h->depth].num = num;
++	h->open[h->depth].lost = 0;
++	h->open[h->depth].elem = pdf_keep_obj(ctx, elem);
++	h->depth++;
++	return !h->looking && (num >= h->lost_len || h->lost[num]);
++}
++
++static void
++remove_key(fz_context *ctx, pdf_obj *dict, const char *key)
++{
++	/* (Asked first: a dictionary that isn't changed isn't saved again.) */
++	if (pdf_dict_gets(ctx, dict, key))
++		pdf_dict_dels(ctx, dict, key);
++}
++
++static void
++remove_copies(fz_context *ctx, pdf_obj *dict)
++{
++	remove_key(ctx, dict, "ActualText");
++	remove_key(ctx, dict, "Alt");
++	remove_key(ctx, dict, "E");
++	remove_key(ctx, dict, "T");
++	remove_key(ctx, dict, "Phoneme");
++}
++
++/* The properties of a tag in the content. (Shared ones, from the resources, are changed where they are: another page
++ * can still list them.) */
++static void
++remove_copies_in_props(fz_context *ctx, pdf_obj *props)
++{
++	pdf_obj *type;
++
++	if (!pdf_is_dict(ctx, props))
++		return;
++	type = pdf_dict_get(ctx, props, PDF_NAME(Type));
++	if (pdf_name_eq(ctx, type, PDF_NAME(OCG)) || pdf_name_eq(ctx, type, PDF_NAME(OCMD)))
++		return;
++	remove_copies(ctx, props);
++	/* An artifact's text. */
++	remove_key(ctx, props, "Contents");
++}
++
++pdf_obj *
++pdf_lookup_struct_parent(fz_context *ctx, pdf_document *doc, pdf_obj *obj)
++{
++	pdf_obj *n = pdf_dict_get(ctx, obj, PDF_NAME(StructParent));
++
++	if (!pdf_is_int(ctx, n))
++		return NULL;
++	return pdf_lookup_number(ctx, pdf_dict_getp(ctx, pdf_trailer(ctx, doc), "Root/StructTreeRoot/ParentTree"), pdf_to_int(ctx, n));
++}
++
++void
++pdf_remove_hidden_copies(fz_context *ctx, pdf_obj *elem, int own)
++{
++	int guard;
++
++	for (guard = 0; pdf_is_dict(ctx, elem) && guard < 1000; guard++)
++	{
++		if (pdf_name_eq(ctx, pdf_dict_get(ctx, elem, PDF_NAME(Type)), PDF_NAME(StructTreeRoot)))
++			break;
++		if (own)
++		{
++			pdf_obj *attr = pdf_dict_get(ctx, elem, PDF_NAME(A));
++			remove_copies(ctx, elem);
++			/* A table's summary. */
++			if (pdf_is_array(ctx, attr))
++			{
++				int i, n = pdf_array_len(ctx, attr);
++				for (i = 0; i < n; i++)
++					remove_key(ctx, pdf_array_get(ctx, attr, i), "Summary");
++			}
++			else
++				remove_key(ctx, attr, "Summary");
++		}
++		own = 1;
++		elem = pdf_dict_get(ctx, elem, PDF_NAME(P));
++	}
++}
++
++/* Something in all the tags open now goes. */
++static void
++tags_lose(fz_context *ctx, pdf_sanitize_processor *p)
++{
++	pdf_hidden_copies *h = p->global_options->hidden;
++	int i;
++
++	if (!h)
++		return;
++	/* (Below one that already did, all did.) */
++	for (i = h->depth - 1; i >= 0 && !h->open[i].lost; i--)
++	{
++		h->open[i].lost = 1;
++		if (h->looking)
++			h->lost[h->open[i].num] = 1;
++		else
++			/* The letters of this content stream are followed in its own tags (mcid_char). */
++			pdf_remove_hidden_copies(ctx, h->open[i].elem, i < p->outer_tags);
++	}
++}
++
++/* As tags_lose, for a picture or a drawing: there are no letters to follow in what the tags say. */
++static void
++tags_lose_picture(fz_context *ctx, pdf_sanitize_processor *p)
++{
++	pdf_hidden_copies *h = p->global_options->hidden;
++	tag_record *lists[2];
++	tag_record *tr;
++	int i;
++
++	if (!h)
++		return;
++	tags_lose(ctx, p);
++	if (h->looking)
++		return;
++	lists[0] = p->pending_tags;
++	lists[1] = p->current_tags;
++	for (i = 0; i < 2; i++)
++		for (tr = lists[i]; tr != NULL; tr = tr->prev)
++			if (tr->mcid_obj)
++			{
++				pdf_remove_hidden_copies(ctx, tr->mcid_obj, 1);
++				pdf_drop_obj(ctx, tr->mcid_obj);
++				tr->mcid_obj = NULL;
++			}
++}
++
+ static void
+ copy_resource(fz_context *ctx, pdf_sanitize_processor *p, pdf_obj *key, const char *name)
+ {
+@@ -750,9 +970,11 @@
+ 
+ 		if (fontdesc->wmode == 0)
+ 		{
+-			bbox.x0 = 0;
++			/* (From MuPDF 1.29: with a negative advance the box was turned inside out, and never removed.) */
++			adv = fz_advance_glyph(ctx, fontdesc->font, p->tos.gid, 0);
++			bbox.x0 = fz_min(adv, 0);
+ 			bbox.y0 = fz_font_descender(ctx, fontdesc->font);
+-			bbox.x1 = fz_advance_glyph(ctx, fontdesc->font, p->tos.gid, 0);
++			bbox.x1 = fz_max(adv, 0);
+ 			bbox.y1 = fz_font_ascender(ctx, fontdesc->font);
+ 		}
+ 		else
+@@ -760,8 +982,9 @@
+ 			fz_rect font_bbox = fz_font_bbox(ctx, fontdesc->font);
+ 			bbox.x0 = font_bbox.x0;
+ 			bbox.x1 = font_bbox.x1;
+-			bbox.y0 = 0;
+-			bbox.y1 = fz_advance_glyph(ctx, fontdesc->font, p->tos.gid, 1);
++			adv = fz_advance_glyph(ctx, fontdesc->font, p->tos.gid, 1);
++			bbox.y0 = fz_min(adv, 0);
++			bbox.y1 = fz_max(adv, 0);
+ 		}
+ 
+ 		if (p->options->text_filter)
+@@ -848,6 +1071,19 @@
+  * If we can't marry up the Alt/ActualText strings with
+  * what we're meeting, just take the easy route and delete
+  * the whole lot. */
++/* Paginaut: a string that letters were taken out of, or are to be, and that doesn't match the page's text goes as a
++ * whole. (Of a tag with both ActualText and Alt, a mismatch in one kept the letters in the other; and a string that
++ * stopped matching after letters went was kept as it was by then.) */
++static void
++drop_mismatch(fz_context *ctx, tag_record *tr, editable_str *str, pdf_obj *key, int remove)
++{
++	if (str->utf8 == NULL || str->pos != -1 || !(remove || str->edited))
++		return;
++	pdf_dict_del(ctx, tr->mcid_obj, key);
++	fz_free(ctx, str->utf8);
++	str->utf8 = NULL;
++}
++
+ static void
+ mcid_char_imp(fz_context *ctx, pdf_sanitize_processor *p, tag_record *tr, int uni, int remove)
+ {
+@@ -861,44 +1097,15 @@
+ 		pdf_dict_del(ctx, tr->mcid_obj, PDF_NAME(E));
+ 		/* Remove the structure title, if there is one. */
+ 		pdf_dict_del(ctx, tr->mcid_obj, PDF_NAME(T));
++		remove_key(ctx, tr->mcid_obj, "Phoneme");
+ 	}
+ 
+-	/* Edit the Alt string */
+ 	walk_string(ctx, uni, remove, &tr->alt);
+-
+-	/* Edit the ActualText string */
++	drop_mismatch(ctx, tr, &tr->alt, PDF_NAME(Alt), remove);
+ 	walk_string(ctx, uni, remove, &tr->actualtext);
+-
+-	/* If we're removing a character, and either of the strings
+-	 * haven't matched up to what we were expecting, then just
+-	 * delete the whole string. */
+-	if (remove)
+-		remove = (tr->alt.pos == -1 || tr->actualtext.pos == -1);
+-	else if (tr->alt.pos >= 0 || tr->actualtext.pos >= 0)
+-	{
+-		/* The strings are making sense so far */
+-		remove = 0;
+-	}
+-
+-	if (remove)
+-	{
+-		/* Anything else we have to err on the side of caution and
+-		 * delete everything that might leak info. */
+-		if (tr->actualtext.pos == -1)
+-			pdf_dict_del(ctx, tr->mcid_obj, PDF_NAME(ActualText));
+-		if (tr->alt.pos == -1)
+-			pdf_dict_del(ctx, tr->mcid_obj, PDF_NAME(Alt));
+-		pdf_drop_obj(ctx, tr->mcid_obj);
+-		tr->mcid_obj = NULL;
+-		fz_free(ctx, tr->alt.utf8);
+-		tr->alt.utf8 = NULL;
+-		fz_free(ctx, tr->actualtext.utf8);
+-		tr->actualtext.utf8 = NULL;
+-	}
++	drop_mismatch(ctx, tr, &tr->actualtext, PDF_NAME(ActualText), remove);
+ }
+ 
+-/* For every character that is processed, consider that character in
+- * every pending/current MCID. */
+ static void
+ mcid_char(fz_context *ctx, pdf_sanitize_processor *p, int uni, int remove)
+ {
+@@ -910,19 +1117,37 @@
+ 		mcid_char_imp(ctx, p, tr, uni, remove);
+ }
+ 
++static int
++is_blank(const char *s)
++{
++	while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n')
++		s++;
++	return *s == 0;
++}
++
++/* Paginaut: what's left of a string goes into the structure tree if all of it was matched by the page's text. Anything
++ * more in it could be what was removed, said another time. */
+ static void
+-update_mcid(fz_context *ctx, pdf_sanitize_processor *p)
++update_mcid_string(fz_context *ctx, tag_record *tag, editable_str *str, pdf_obj *key)
+ {
+-	tag_record *tag = p->current_tags;
++	if (str->utf8 == NULL || !str->edited)
++		return;
++	if (str->pos == -1 || !is_blank(str->utf8 + str->pos) || is_blank(str->utf8))
++		pdf_dict_del(ctx, tag->mcid_obj, key);
++	else
++		pdf_dict_put_text_string(ctx, tag->mcid_obj, key, str->utf8);
++	str->edited = 0;
++}
+ 
++static void
++update_mcid(fz_context *ctx, pdf_sanitize_processor *p, tag_record *tag)
++{
+ 	if (tag == NULL)
+ 		return;
+ 	if (tag->mcid_obj == NULL)
+ 		return;
+-	if (tag->alt.edited)
+-		pdf_dict_put_text_string(ctx, tag->mcid_obj, PDF_NAME(Alt), tag->alt.utf8 ? tag->alt.utf8 : "");
+-	if (tag->actualtext.edited)
+-		pdf_dict_put_text_string(ctx, tag->mcid_obj, PDF_NAME(ActualText), tag->actualtext.utf8 ? tag->actualtext.utf8 : "");
++	update_mcid_string(ctx, tag, &tag->alt, PDF_NAME(Alt));
++	update_mcid_string(ctx, tag, &tag->actualtext, PDF_NAME(ActualText));
+ }
+ 
+ /* Process a string (from buf, of length len), from position *pos onwards.
+@@ -977,7 +1202,10 @@
+ 		 * or not), we consider any MCIDs that are in effect. */
+ 		mcid_char(ctx, p, uni, remove);
+ 		if (remove)
++		{
++			tags_lose(ctx, p);
+ 			return;
++		}
+ 		*pos += *inc;
+ 		*inc = 0;
+ 	}
+@@ -1569,6 +1797,8 @@
+ 	else if (sd->p->options->culler && sd->p->options->culler(ctx, sd->p->options->opaque, r, sd->type))
+ 	{
+ 		/* This segment can be skipped */
++		if (sd->type != FZ_CULL_PATH_DROP && sd->type != FZ_CULL_CLIP_PATH_DROP)
++			tags_lose_picture(ctx, sd->p);
+ 	}
+ 	else
+ 	{
+@@ -2485,6 +2715,20 @@
+ 
+ /* shadings, images, xobjects */
+ 
++/* Paginaut: in the look (see drop_hidden_copies), only whether the picture will be touched. */
++static int
++look_at_picture(fz_context *ctx, pdf_sanitize_processor *p)
++{
++	fz_matrix ctm;
++
++	if (!pdf_hidden_copies_looking(ctx, p->global_options->hidden))
++		return 0;
++	ctm = fz_concat(p->gstate->sent.ctm, p->transform);
++	if (p->global_options->picture_touched && p->global_options->picture_touched(ctx, p->global_options->opaque, ctm))
++		tags_lose_picture(ctx, p);
++	return 1;
++}
++
+ static void
+ pdf_filter_BI(fz_context *ctx, pdf_processor *proc, fz_image *image, const char *colorspace)
+ {
+@@ -2505,12 +2749,17 @@
+ 	}
+ 
+ 	filter_flush(ctx, p, FLUSH_ALL);
++	if (look_at_picture(ctx, p))
++		return;
+ 	if (p->super.chain->op_BI)
+ 	{
+ 		if (p->options->image_filter)
+ 		{
+ 			fz_matrix ctm = fz_concat(p->gstate->sent.ctm, p->transform);
++			fz_image *old_image = image;
+ 			image = p->options->image_filter(ctx, p->options->opaque, ctm, "<inline>", image, p->gstate->clip_rect);
++			if (image != old_image)
++				tags_lose_picture(ctx, p);
+ 			if (image)
+ 			{
+ 				fz_try(ctx)
+@@ -2579,6 +2828,8 @@
+ 	}
+ 
+ 	filter_flush(ctx, p, FLUSH_ALL);
++	if (look_at_picture(ctx, p))
++		return;
+ 	if (p->super.chain->op_Do_image)
+ 	{
+ 		if (p->options->image_filter)
+@@ -2591,6 +2842,9 @@
+ 			new_image = image;
+ 		}
+ 
++		if (new_image != image)
++			tags_lose_picture(ctx, p);
++
+ 		if (new_image == image)
+ 		{
+ 			if (p->global_options->instance_forms)
+@@ -2647,9 +2901,18 @@
+ 		/* Copy an instance of the form with a new unique name. */
+ 		pdf_obj *new_xobj;
+ 		char buf[40];
++		pdf_hidden_copies *h = p->global_options->hidden;
++		int depth = h ? h->depth : 0;
+ 		create_resource_name(ctx, p, PDF_NAME(XObject), "Fm", buf, sizeof buf);
+ 		transform = fz_concat(p->gstate->sent.ctm, p->transform);
++		/* (The form can be a tag's content by itself.) */
++		if (h)
++			(void)open_a_tag(ctx, h, h->looking ? NULL : pdf_lookup_struct_parent(ctx, p->doc, xobj));
+ 		new_xobj = pdf_filter_xobject_instance(ctx, xobj, p->new_rstack->resources, transform, p->global_options, NULL);
++		close_tags(ctx, h, depth);
++		/* (Only looked at.) */
++		if (new_xobj == NULL)
++			return;
+ 		fz_try(ctx)
+ 		{
+ 			add_resource(ctx, p, PDF_NAME(XObject), buf, new_xobj);
+@@ -2715,6 +2978,7 @@
+ 	}
+ 	bmc->prev = p->pending_tags;
+ 	p->pending_tags = bmc;
++	(void)open_a_tag(ctx, p->global_options->hidden, NULL);
+ }
+ 
+ static void
+@@ -2748,10 +3012,23 @@
+ 
+ 	/* Look to see if this has an mcid object */
+ 	mcid = pdf_dict_get(ctx, cooked, PDF_NAME(MCID));
+-	if (!pdf_is_number(ctx, mcid))
++	if (pdf_is_number(ctx, mcid) && !pdf_hidden_copies_looking(ctx, p->global_options->hidden))
++	{
++		bdc->mcid_num = pdf_to_int(ctx, mcid);
++		str = pdf_lookup_mcid_in_mcids(ctx, bdc->mcid_num, p->structarray);
++		/* (Paginaut: the lookup wants the number in the tag's K, and misses one given as a single dictionary.) */
++		if (str == NULL)
++			str = pdf_array_get(ctx, p->structarray, bdc->mcid_num);
++		if (pdf_is_dict(ctx, str))
++			bdc->mcid_obj = pdf_keep_obj(ctx, str);
++	}
++	if (open_a_tag(ctx, p->global_options->hidden, bdc->mcid_obj))
++	{
++		remove_copies_in_props(ctx, cooked);
++		remove_copies_in_props(ctx, raw);
++	}
++	if (bdc->mcid_obj == NULL)
+ 		return;
+-	bdc->mcid_num = pdf_to_int(ctx, mcid);
+-	bdc->mcid_obj = pdf_keep_obj(ctx, pdf_lookup_mcid_in_mcids(ctx, bdc->mcid_num, p->structarray));
+ 	str = pdf_dict_get(ctx, bdc->mcid_obj, PDF_NAME(Alt));
+ 	if (str)
+ 		bdc->alt.utf8 = pdf_new_utf8_from_pdf_string_obj(ctx, str);
+@@ -2788,11 +3065,17 @@
+ 
+ 	/* If we have any pending tags, pop one of those. If not,
+ 	 * pop one of the current ones, and pass the EMC on. */
++	/* (Paginaut: the pending ones are written into the structure tree too. Theirs is the text that went as a whole.) */
++	if ((p->pending_tags || p->current_tags) && p->global_options->hidden && p->global_options->hidden->depth > p->outer_tags)
++		close_tags(ctx, p->global_options->hidden, p->global_options->hidden->depth - 1);
+ 	if (p->pending_tags != NULL)
++	{
++		update_mcid(ctx, p, p->pending_tags);
+ 		pop_tag(ctx, p, &p->pending_tags);
++	}
+ 	else if (p->current_tags)
+ 	{
+-		update_mcid(ctx, p);
++		update_mcid(ctx, p, p->current_tags);
+ 		copy_resource(ctx, p, PDF_NAME(Properties), pdf_to_name(ctx, p->current_tags->raw));
+ 		pop_tag(ctx, p, &p->current_tags);
+ 		if (p->super.chain->op_EMC)
+@@ -2835,10 +3118,17 @@
+ pdf_close_sanitize_processor(fz_context *ctx, pdf_processor *proc)
+ {
+ 	pdf_sanitize_processor *p = (pdf_sanitize_processor*)proc;
++	tag_record *tag;
+ 	while (!filter_pop(ctx, p))
+ 	{
+ 		/* Nothing to do in the loop, all work done above */
+ 	}
++	/* Paginaut: tags the content never closes. */
++	for (tag = p->pending_tags; tag != NULL; tag = tag->prev)
++		update_mcid(ctx, p, tag);
++	for (tag = p->current_tags; tag != NULL; tag = tag->prev)
++		update_mcid(ctx, p, tag);
++	close_tags(ctx, p->global_options->hidden, p->outer_tags);
+ 	pdf_close_processor(ctx, p->super.chain);
+ }
+ 
+@@ -3061,6 +3351,7 @@
+ 	proc->options = sopts;
+ 	proc->transform = transform;
+ 	proc->path = NULL;
++	proc->outer_tags = options && options->hidden ? options->hidden->depth : 0;
+ 
+ 	fz_try(ctx)
+ 	{
