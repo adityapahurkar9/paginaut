@@ -73,17 +73,15 @@ About 2,050 characters.
 
 For the release being uploaded: Play Console › the release › Release notes. Only what changed on Android.
 
-0.6.11:
+0.6.12:
 
 ```
 Fixes in this version:
-• Sharing now works for books and files that Paginaut opens from your phone's folders. Before, some couldn't be shared.
-• Different files with the same name each keep their own place.
-• Read and Book modes keep chapter numbers such as "I" and "V", and leave out page numbers such as "Page iv of 12".
-• The "Opening…" message no longer disappears before a file has opened.
+• Security updates to the parts that open PDFs and RAR comics.
+• Read and Book modes no longer leave out large chapter titles, such as "Chapter 1" and "Chapter 2", at the top of pages.
 ```
 
-394 characters.
+207 characters.
 
 ## Graphics
 

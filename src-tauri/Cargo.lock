@@ -2956,7 +2956,7 @@ dependencies = [
 
 [[package]]
 name = "paginaut"
-version = "0.9.20"
+version = "0.9.21"
 dependencies = [
  "cc",
  "chacha20poly1305",

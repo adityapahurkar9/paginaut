@@ -933,7 +933,7 @@ themselves (docs/PLAY-DATA-SAFETY.md stays "no data collected").
 - [ ] More detail in the log when turned on in Settings
 - [ ] On Linux, tried in the running app (WebKitGTK): the pane, the crash offer, the issue form filled in
 
-## After 0.9.20: security updates of the libraries (2026-12-23, not released yet)
+## 0.9.21 (Windows, Linux) and Android 0.6.12: Redact removes hidden copies, library security updates
 - [x] MuPDF 1.28.5 → 1.28.7 (the seven patches in native/build-mupdf.ps1 still apply). Redact left the removed text in a
       tagged PDF's structure (its ActualText), so it could still be read in the saved file: gone with 1.28.7 where part
       of a tag's text is redacted (examples/redact_test.rs checks it), not in the cases below
