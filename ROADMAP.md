@@ -971,6 +971,11 @@ themselves (docs/PLAY-DATA-SAFETY.md stays "no data collected").
       (also seen before the patch, never when that part runs alone; an unchanged box closes when the window loses focus)
 - [x] A form script that made `event` throw when read (a getter on event.value) closed the app as the page was shown:
       such a result now counts as no script (build-mupdf.ps1). Unit test: a_form_script_that_breaks_its_event_does_no_harm
+- [x] Built 2026-12-24: release/v0.9.21 (Windows installer, Linux .deb and AppImage from Ubuntu 22.04, each with its
+      .sig; latest.json; addons.json) and release/android/Paginaut_0.6.12.aab. tools/test-all.ps1, functions-test.mjs (118),
+      app-test.mjs (61) and staged_release passed; the .deb's and the AppImage's command line start in Ubuntu 22.04. The
+      Android bundle wasn't tried on a device
+- [ ] Publish v0.9.21 and android-v0.6.12 on GitHub; upload 0.6.12 to Google Play
 - [ ] veraPDF over the PDF/A results with MuPDF 1.28.7
 - When MuPDF changes, delete native/mupdf/build in the WSL checkouts first (~/paginaut, 22.04's /root/paginaut-release):
   make goes by dates, and a release's older files keep objects of the version before. Done for 1.28.7
