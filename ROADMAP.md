@@ -945,6 +945,8 @@ themselves (docs/PLAY-DATA-SAFETY.md stays "no data collected").
 - [x] Built 2027-01-02: release/v0.9.22 (Windows installer, Linux .deb and AppImage from Ubuntu 22.04, each with its .sig;
       latest.json; addons.json). tools/test-all.ps1 passed, and every way of opening was tried in a debug build on Windows.
       Not tried: the finished installer, the window on Linux, app-test.mjs and functions-test.mjs
+- [x] Published 2027-01-02: v0.9.22 as the latest GitHub release (releases/latest/download/latest.json checked: 0.9.22, all
+      three platforms)
 
 ## 0.9.21 (Windows, Linux) and Android 0.6.12: Redact removes hidden copies, library security updates
 - [x] MuPDF 1.28.5 → 1.28.7 (the seven patches in native/build-mupdf.ps1 still apply). Redact left the removed text in a
