@@ -11,6 +11,15 @@ from the "Report a problem" form (labels bug and from-app), with only the parts 
 
 ## Open
 
+### Windows (reported 2026-12-28)
+
+- [x] "Save changes to …?": a long file name without spaces (words joined by _ and -) runs out over the dialog's right
+      edge instead of wrapping inside it. Seen on closing a file after OCR. The title has no rule to break long words;
+      Android's dialog title has none either, though its text does (src/styles.css, .dialog h2; src/mobile/mobile.css,
+      .dialog h3; the title is made in src/store.ts, closeTab)
+      Fixed in 0.9.22: long words break inside every dialog, its title and its text (Android: in the source, goes out
+      with its next version)
+
 ### Fourth review: the fixes in the sections below (2026-12-23; fixed the same day; in 0.9.20 and Android 0.6.11)
 
 - [x] A text box opened while the file is saved lands on the wrong page when that save removes or moves pages; an

@@ -4,6 +4,7 @@
 //   Book             the text reflowed into a two-page book, full screen, with page turns
 import { computed, effect } from "@preact/signals";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { api } from "./api";
 import { activeKey, activeTab, findOpen, settings, tabs, updateSettings, type Tab } from "./store";
 
 export type ViewMode = "single" | "double" | "read" | "book";
@@ -33,11 +34,17 @@ export async function setViewMode(tab: Tab, mode: ViewMode) {
     tab.mode.value = "pages";
   } else tab.mode.value = mode;
   if (mode === "book") {
-    if (!beforeBook?.fullscreen) await win.setFullscreen(true);
+    if (!beforeBook?.fullscreen) {
+      await api.windowBook(true).catch(() => {});
+      await win.setFullscreen(true);
+    }
   } else if (cur === "book") {
     const b = beforeBook;
     beforeBook = null;
-    if (b && !b.fullscreen) await win.setFullscreen(false);
+    if (b && !b.fullscreen) {
+      await win.setFullscreen(false);
+      await api.windowBook(false).catch(() => {});
+    }
   }
 }
 

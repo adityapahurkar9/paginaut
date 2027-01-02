@@ -113,6 +113,7 @@ export async function startApp(exe, files, tmp) {
   // What Paginaut keeps outside its browser profile: moved aside, so that it starts as new, and put back at the end.
   const kept = [
     [path.join(process.env.APPDATA, "app.paginaut.reader"), "storage.json"],
+    [path.join(process.env.APPDATA, "app.paginaut.reader"), "window.json"],
     [path.join(process.env.LOCALAPPDATA, "app.paginaut.reader/logs"), "running"],
     [path.join(process.env.LOCALAPPDATA, "app.paginaut.reader/logs"), "paginaut.log"],
   ].map(([dir, name]) => ({ from: path.join(dir, name), to: path.join(tmp, `kept-${name}`) }));

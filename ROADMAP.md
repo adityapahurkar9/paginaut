@@ -933,6 +933,19 @@ themselves (docs/PLAY-DATA-SAFETY.md stays "no data collected").
 - [ ] More detail in the log when turned on in Settings
 - [ ] On Linux, tried in the running app (WebKitGTK): the pane, the crash offer, the issue form filled in
 
+## 0.9.22 (Windows, Linux): the window opens as it was closed
+- [x] Paginaut remembers how its window was when it was closed: maximized, full screen (F11), or a window with its size
+      and place (src-tauri/src/winstate.rs, window.json in the data folder). It opens that way at once, without a jump.
+      A place that's out of reach now (a monitor unplugged) isn't used. Book mode's full screen doesn't count
+- [x] Settings › General › Open Paginaut: Same as last time (the default), Maximized, In a window. A new window (Ctrl+N, or
+      starting Paginaut again) follows it too; a tab moved to a window of its own stays a window
+- [x] The first start takes up 70% of the screen (without the taskbar) instead of 1280 × 860, which didn't fit small or
+      scaled screens. "In a window" has a size: the last one (the default), or a percentage of the screen, 30–100%
+- [x] A long file name without spaces no longer runs out of "Save changes to …?" and the other dialogs (BUGS.md)
+- [x] Built 2027-01-02: release/v0.9.22 (Windows installer, Linux .deb and AppImage from Ubuntu 22.04, each with its .sig;
+      latest.json; addons.json). tools/test-all.ps1 passed, and every way of opening was tried in a debug build on Windows.
+      Not tried: the finished installer, the window on Linux, app-test.mjs and functions-test.mjs
+
 ## 0.9.21 (Windows, Linux) and Android 0.6.12: Redact removes hidden copies, library security updates
 - [x] MuPDF 1.28.5 → 1.28.7 (the seven patches in native/build-mupdf.ps1 still apply). Redact left the removed text in a
       tagged PDF's structure (its ActualText), so it could still be read in the saved file: gone with 1.28.7 where part

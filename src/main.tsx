@@ -54,7 +54,8 @@ initOffice();
 // so the window shows their tabs at once instead of Home, and the engine reads them while the UI starts.
 // Once: the script that hands them over runs again if the page reloads, when they may be closed or in another window.
 const launch = (window as { __paginautLaunch?: string[] }).__paginautLaunch;
-if (launch?.length && firstLoad()) void openFiles(launch, true);
+const first = firstLoad();
+if (launch?.length && first) void openFiles(launch, true);
 
 render(<App />, document.getElementById("app")!);
 
@@ -69,7 +70,13 @@ setTimeout(() => void offerReportAfterCrash(), 1500);
 
 // Show the window once the first frame is painted (no white flash). WebKitGTK (Linux) paints no frames for a
 // window that isn't shown yet, so a moment later it's shown regardless.
-const showWindow = () => void getCurrentWindow().show();
+// It was full screen when it was closed last: again, once it's shown (appwindows.rs, open_main).
+let fullscreen = first && !!(window as { __paginautFullscreen?: boolean }).__paginautFullscreen;
+const showWindow = () => {
+  void getCurrentWindow().show();
+  if (fullscreen) void getCurrentWindow().setFullscreen(true);
+  fullscreen = false;
+};
 requestAnimationFrame(() => requestAnimationFrame(showWindow));
 setTimeout(showWindow, 300);
 

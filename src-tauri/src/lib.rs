@@ -24,6 +24,8 @@ mod appwindows;
 #[cfg(desktop)]
 mod webpdf;
 #[cfg(desktop)]
+mod winstate;
+#[cfg(desktop)]
 mod defaults;
 #[cfg(windows)]
 #[cfg(windows)]
@@ -282,6 +284,7 @@ fn run_desktop() {
         .plugin(tauri_plugin_opener::init())
         .manage(AppState { engine, started: std::time::Instant::now() })
         .manage(appwindows::Windows::new())
+        .manage(winstate::WinStates::default())
         .on_window_event(appwindows::on_window_event)
         .register_asynchronous_uri_scheme_protocol("paginaut", app::protocol)
         .invoke_handler(tauri::generate_handler![
@@ -451,6 +454,7 @@ fn run_desktop() {
             appwindows::drag_ghost,
             appwindows::drag_ghost_hide,
             appwindows::tab_hover,
+            winstate::window_book,
             memory_level,
         ])
         .setup(move |app| {
@@ -487,8 +491,9 @@ fn run_desktop() {
         })
         .build(tauri::generate_context!())
         .expect("error while running Paginaut")
-        .run(|_, event| {
+        .run(|app, event| {
             if let tauri::RunEvent::Exit = event {
+                appwindows::save_last(app);
                 errlog::closed();
                 clear_temp();
             }

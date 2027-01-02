@@ -9,6 +9,7 @@ use parking_lot::Mutex;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
+use crate::winstate::{self, Opening, Start};
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 
 /// What a new window starts with: files to open, or a tab moved from another window (the page's own record of
@@ -50,18 +51,26 @@ impl Windows {
 
 /// The first window, from the config (`create: false` there). The files Paginaut was started with are put in its
 /// page before it loads, so it opens them before drawing anything: no Home screen first, and no wait for the page
-/// to ask (its first requests wait for its whole start-up script).
+/// to ask (its first requests wait for its whole start-up script). It opens as it was closed last, or as the settings say
+/// (winstate.rs).
 pub fn open_main(app: &AppHandle, launch: &[String]) -> Result<WebviewWindow, String> {
     let config = app.config().app.windows.iter().find(|w| w.label == "main").ok_or("no main window in the config")?;
     let mut b = WebviewWindowBuilder::from_config(app, config).map_err(|e| e.to_string())?;
-    if let Some(script) = crate::prefs::script(app) {
+    let stored = crate::prefs::stored(app);
+    if let Some(script) = stored.as_ref().and_then(crate::prefs::script) {
         b = b.initialization_script(script);
+    }
+    let opening = Opening::from_settings(stored.as_ref().and_then(crate::prefs::settings).as_ref());
+    let state = winstate::at_start(app, opening);
+    if state.fullscreen {
+        b = b.initialization_script("window.__paginautFullscreen = true;");
     }
     if !launch.is_empty() {
         let files = serde_json::to_string(launch).map_err(|e| e.to_string())?;
         b = b.initialization_script(format!("window.__paginautLaunch = {files};"));
     }
     let win = b.build().map_err(|e| e.to_string())?;
+    winstate::arrange(&win, state, opening);
     window_ready(&win);
     Ok(win)
 }
@@ -92,6 +101,9 @@ pub fn window_ready(win: &WebviewWindow) {
 
 /// Keeps track of the window used last and forgets closed ones.
 pub fn on_window_event(win: &tauri::Window, event: &tauri::WindowEvent) {
+    if ours(win.label()) {
+        winstate::on_window_event(win, event);
+    }
     let state = win.state::<Windows>();
     match event {
         tauri::WindowEvent::Focused(true) if ours(win.label()) => *state.last_focused.lock() = win.label().to_owned(),
@@ -127,6 +139,12 @@ pub fn on_window_event(win: &tauri::Window, event: &tauri::WindowEvent) {
     }
 }
 
+/// Paginaut ends without its windows closing first (an update's restart): how the one used last is, is kept.
+pub fn save_last(app: &AppHandle) {
+    let label = app.state::<Windows>().last_focused.lock().clone();
+    winstate::save(app, &label);
+}
+
 /// The window used last (another one if it's gone).
 fn last_window(app: &AppHandle) -> Option<WebviewWindow> {
     let label = app.state::<Windows>().last_focused.lock().clone();
@@ -134,21 +152,27 @@ fn last_window(app: &AppHandle) -> Option<WebviewWindow> {
 }
 
 /// Opens a new window, with its top-left at `at` (physical pixels on the screen) or a little below and right of
-/// the window used last.
+/// the window used last. A new one of its own (no tab moved into it) is maximized if the settings say so, or if they say
+/// "same as last time" and the window used last is.
 pub fn open_window(app: &AppHandle, at: Option<PhysicalPosition<f64>>, start: WindowStart) -> Result<WebviewWindow, String> {
     let state = app.state::<Windows>();
     let label = format!("w-{}", state.next.fetch_add(1, Ordering::Relaxed));
+    let own = at.is_none() && start.tab.is_none();
     state.starts.lock().insert(label.clone(), start);
-    // The size of the window used last (unless maximized: then the usual size).
+    let stored = crate::prefs::stored(app);
+    let opening = Opening::from_settings(stored.as_ref().and_then(crate::prefs::settings).as_ref());
+    // The size of the window used last; part of the screen if that's maximized or full screen, or if the settings say so.
     let last = last_window(app);
     let (mut w, mut h) = (1280.0, 860.0);
     let mut pos = None;
+    let mut large = false;
     if let Some(l) = &last {
         let scale = l.scale_factor().unwrap_or(1.0);
-        if !l.is_maximized().unwrap_or(false) {
-            if let Ok(s) = l.inner_size() {
-                (w, h) = (s.width as f64 / scale, s.height as f64 / scale);
-            }
+        large = l.is_maximized().unwrap_or(false) || l.is_fullscreen().unwrap_or(false);
+        if large || own && opening.by_part {
+            (w, h) = winstate::usual_size(l, opening.part).unwrap_or((w, h));
+        } else if let Ok(s) = l.inner_size() {
+            (w, h) = (s.width as f64 / scale, s.height as f64 / scale);
         }
         if at.is_none() {
             if let Ok(p) = l.outer_position() {
@@ -165,15 +189,24 @@ pub fn open_window(app: &AppHandle, at: Option<PhysicalPosition<f64>>, start: Wi
     if at.is_none() && pos.is_none() {
         b = b.center();
     }
-    if let Some(script) = crate::prefs::script(app) {
+    if let Some(script) = stored.as_ref().and_then(crate::prefs::script) {
         b = b.initialization_script(script);
     }
+    let maximized = own
+        && match opening.start {
+            Start::Last => large,
+            Start::Maximized => true,
+            Start::Window => false,
+        };
     let win = b.build().map_err(|e| {
         state.starts.lock().remove(&label);
         e.to_string()
     })?;
     if let Some(p) = at.or(pos) {
         let _ = win.set_position(p);
+    }
+    if maximized {
+        let _ = win.maximize();
     }
     window_ready(&win);
     Ok(win)

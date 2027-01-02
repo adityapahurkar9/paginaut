@@ -760,6 +760,8 @@ export const api = {
   windowAt: () => invoke<{ label: string; title: string; x: number } | null>("window_at"),
   /** The window's title (its document), what other windows call it, its files, and whether it has unsaved changes. */
   windowReport: (title: string, summary: string, paths: string[], dirty: boolean) => invoke<void>("window_report", { title, summary, paths, dirty }),
+  /** Book mode puts this window in full screen (or has taken it out again): not how it opens next time. */
+  windowBook: (on: boolean) => invoke<void>("window_book", { on }),
   /** The other window that has `path` open, if one has. */
   windowWith: (path: string) => invoke<string | null>("window_with", { path }),
   /** Brings that window forward at its tab for `path`. */

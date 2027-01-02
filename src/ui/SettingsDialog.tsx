@@ -8,7 +8,7 @@ import { deleteModel, downloadModel, downloads, loadLangs, ocrLangs, rememberCho
 import { moveOnRail, onRail, openPane, railOrder, railShown, resetRail, setOnRail, setRailShown } from "../panes";
 import { downloadVoice, loadPiperVoices, piperVoices, playSample, removeVoice, samplePlaying, stopSample, stopVoiceDownload, voiceDownloads, type PiperVoice } from "../speech";
 import { VoiceChoices } from "./SpeechBar";
-import { onLinux, settings, settingsOpen, showToast, updateSettings, type Settings, type SettingsTab } from "../store";
+import { START_PERCENT, onLinux, settings, settingsOpen, showToast, updateSettings, type Settings, type SettingsTab } from "../store";
 import { api } from "../api";
 import { About, Shortcuts } from "./HelpDialogs";
 import { OfficeSettings } from "./OfficeUI";
@@ -112,6 +112,33 @@ function Seg<T extends string | boolean>({ value, items, set }: { value: T; item
 
 const put = (patch: Partial<Settings>) => updateSettings(patch);
 
+type StartWindow = NonNullable<Settings["startWindow"]>;
+const START_HINTS: Record<StartWindow, string> = {
+  last: "However it was when you closed it: maximized, full screen (F11), or a window of the same size in the same place.",
+  maximized: "Always fills the screen, with the taskbar still showing.",
+  window: "Always a window you can move around.",
+};
+
+/** "In a window": how large. */
+function WindowSize() {
+  const s = settings.value;
+  const size = s.startSize ?? "last";
+  const percent = s.startPercent ?? START_PERCENT;
+  // (As winstate.rs, part_of.)
+  const px = (whole: number, least: number) => Math.round(Math.min(whole, Math.max(least, (whole * percent) / 100)));
+  return (
+    <Field label="Window size" hint={size === "last" ? "The size and place the window had when you last used it." : `${px(screen.availWidth, 560)} × ${px(screen.availHeight, 400)} on this screen, in the middle of it.`}>
+      <Seg value={size} items={[["last", "Last size"], ["percent", "Percentage of the screen"]]} set={(startSize: "last" | "percent") => put({ startSize })} />
+      {size === "percent" && (
+        <div class="ps-line">
+          <input type="range" min={30} max={100} step={5} value={percent} aria-label="Percentage of the screen" onInput={(e) => put({ startPercent: +(e.target as HTMLInputElement).value })} />
+          <span>{percent}%</span>
+        </div>
+      )}
+    </Field>
+  );
+}
+
 function General() {
   const s = settings.value;
   return (
@@ -124,6 +151,10 @@ function General() {
           </button>
         </div>
       </Field>
+      <Field label="Open Paginaut" hint={START_HINTS[s.startWindow ?? "last"]}>
+        <Seg value={s.startWindow ?? "last"} items={[["last", "Same as last time"], ["maximized", "Maximized"], ["window", "In a window"]]} set={(startWindow: StartWindow) => put({ startWindow })} />
+      </Field>
+      {s.startWindow === "window" && <WindowSize />}
       <Field label="Pages">
         <Check on={s.night} label="Dark pages (night mode)" hint="Pages shown light on dark; photos keep their colours. Ctrl+Shift+N" set={(night) => put({ night })} />
         <Check on={s.coverSeparate} label="Cover page on its own in Double page view" set={(coverSeparate) => put({ coverSeparate })} />

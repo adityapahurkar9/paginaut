@@ -53,19 +53,28 @@ fn from_settings_file(dir: &std::path::Path) -> Option<serde_json::Value> {
     Some(serde_json::json!({ "saved": v.get("saved")?.as_f64()?, "items": { "paginaut.settings": serde_json::to_string(settings).ok()? } }))
 }
 
-/// The page's start-up line with the mirror, or None without one.
-pub fn script(app: &AppHandle) -> Option<String> {
+/// The mirror as it's in the file, or None without one.
+pub fn stored(app: &AppHandle) -> Option<serde_json::Value> {
     let dir = dir(app).ok()?;
     // One written before 0.9.8 was readable by other accounts.
     #[cfg(unix)]
     let _ = make_private(&dir.join("storage.json"));
-    let value = std::fs::read_to_string(dir.join("storage.json"))
+    std::fs::read_to_string(dir.join("storage.json"))
         .ok()
         .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
         .filter(is_mirror)
-        .or_else(|| from_settings_file(&dir))?;
+        .or_else(|| from_settings_file(&dir))
+}
+
+/// The page's settings (store.ts, Settings) in the mirror.
+pub fn settings(stored: &serde_json::Value) -> Option<serde_json::Value> {
+    serde_json::from_str(stored.get("items")?.get("paginaut.settings")?.as_str()?).ok()
+}
+
+/// The page's start-up line with the mirror.
+pub fn script(stored: &serde_json::Value) -> Option<String> {
     // Written again from the parsed value, so only JSON reaches the page.
-    Some(format!("window.__paginautStorage = {};", serde_json::to_string(&value).ok()?))
+    Some(format!("window.__paginautStorage = {};", serde_json::to_string(stored).ok()?))
 }
 
 #[tauri::command]

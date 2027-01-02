@@ -98,6 +98,12 @@ export interface Settings {
   /** Page numbers / headers / footers and watermark dialogs' last choices. */
   headers?: Partial<HeaderSettings>;
   watermark?: Partial<WatermarkSettings>;
+  /** How Paginaut's window opens: as it was closed last (unless chosen otherwise), maximized, or a window (winstate.rs). */
+  startWindow?: "last" | "maximized" | "window";
+  /** "window": the size it last had (unless chosen otherwise), or startPercent of the screen. */
+  startSize?: "last" | "percent";
+  /** How much of the screen a window takes up that has no size to go back to, as on the first start (START_PERCENT). */
+  startPercent?: number;
   /** Save rotations automatically (PDFs only, when nothing else changed). */
   autoSaveRotations: boolean;
   /** Which toolbar is showing (File is a menu, not a tab). */
@@ -151,6 +157,9 @@ export interface ReflowSettings {
 }
 
 export const REFLOW_DEFAULTS: ReflowSettings = { font: "sitka", size: 19, spacing: 1.55, margins: "normal", justify: true, paper: "auto" };
+
+/** As winstate.rs has it. */
+export const START_PERCENT = 70;
 
 const SETTINGS_KEY = "paginaut.settings";
 

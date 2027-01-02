@@ -324,7 +324,7 @@ button.row { width: 100%; padding: 0; border: 0; background: transparent; text-a
   width: 100%; max-width: 380px; box-sizing: border-box; display: flex; flex-direction: column; gap: 10px; padding: 22px;
   border-radius: 20px; background: var(--panel); color: var(--tx); animation: pop 0.18s var(--ease);
 }
-.dialog h3 { margin: 4px 0 0; font-size: 18px; }
+.dialog h3 { margin: 4px 0 0; font-size: 18px; overflow-wrap: anywhere; }
 .dialog p { margin: 0; color: var(--tx2); overflow-wrap: anywhere; }
 .dialog input { height: 46px; padding: 0 14px; border: 1.5px solid var(--bd2); border-radius: 12px; background: var(--bg); color: var(--tx); font-size: 16px; outline: none; -webkit-user-select: text; user-select: text; }
 .dialog input:focus { border-color: var(--acc); }
